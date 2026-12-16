@@ -1,0 +1,27 @@
+services:
+  finn:
+    build: .
+    ports:
+      - "1688:1688"
+    environment:
+      PORT: "1688"
+      FINN_DATA_DIR: /var/data
+      FINN_BOOTSTRAP: /var/data/finn-bootstrap.json
+      # Match the URL you open in the browser (passkeys / WebAuthn).
+      FINN_RP_ID: localhost
+      FINN_ORIGIN: http://127.0.0.1:1688
+      # Optional: LM Studio (or similar) running on the host
+      # FINN_AI_BASE_URL: http://host.docker.internal:1234
+      # FINN_AI_PROVIDER: lmstudio
+      # FINN_AI_KEY: lmstudio
+      # FINN_AI_MODEL: your-model-id
+      # Optional: protect MCP if you expose the port beyond loopback
+      # FINN_MCP_TOKEN: replace-me
+    volumes:
+      - finn-data:/var/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  finn-data:

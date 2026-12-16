@@ -1,0 +1,4 @@
+{
+  "dbPath": "/absolute/path/to/your.db",
+  "setupComplete": false
+}
