@@ -20,21 +20,38 @@ export async function GET(req: NextRequest) {
   const bounds = periodBounds(period);
   const dateFormat = parseDateFormat(getSetting("pref_date_format", ""));
   const db = getDb();
-  const rows = db
+
+  // Single-pass scan over the period's leaf transactions grouped by category_id.
+  const aggRows = db
     .prepare(
-      `SELECT c.id AS category_id, c.name, c.icon, c.kind, c.sort, c.excluded, c.color,
-              COALESCE(b.amount, 0) AS threshold,
-              COALESCE((
-                SELECT SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END)
-                FROM ledger.transactions t
-                WHERE t.category_id = c.id AND ${dateSql} AND ${LEAF_TX_SQL}
-              ), 0) AS spent
-       FROM categories c
-       LEFT JOIN budgets b ON b.category_id = c.id
-       WHERE c.kind = 'expense'
-       ORDER BY c.excluded ASC, spent DESC, c.name`,
+      `SELECT t.category_id,
+              SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END) AS expense_spent,
+              SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END) AS income_amount,
+              SUM(ABS(t.amount)) AS transfer_amount
+       FROM ledger.transactions t
+       WHERE ${dateSql}
+         AND ${LEAF_TX_SQL}
+         AND t.category_id IS NOT NULL
+       GROUP BY t.category_id`,
     )
     .all(...dateArgs) as {
+    category_id: number;
+    expense_spent: number;
+    income_amount: number;
+    transfer_amount: number;
+  }[];
+
+  const aggByCat = new Map(aggRows.map((r) => [r.category_id, r]));
+
+  const allCats = db
+    .prepare(
+      `SELECT c.id AS category_id, c.name, c.icon, c.kind, c.sort, c.excluded, c.color,
+              COALESCE(b.amount, 0) AS threshold
+       FROM categories c
+       LEFT JOIN budgets b ON b.category_id = c.id
+       ORDER BY c.sort, c.name`,
+    )
+    .all() as {
     category_id: number;
     name: string;
     icon: string;
@@ -43,15 +60,16 @@ export async function GET(req: NextRequest) {
     excluded: number;
     color: string;
     threshold: number;
-    spent: number;
   }[];
 
-  const budgets = rows
+  const budgets = allCats
+    .filter((r) => r.kind === "expense")
     .map((r) => {
       const excluded = !!r.excluded;
       const monthly = excluded ? 0 : r.threshold;
       const threshold = Math.round(monthly * scale * 100) / 100;
-      const spent = Math.round(Number(r.spent) * 100) / 100;
+      const rawSpent = Number(aggByCat.get(r.category_id)?.expense_spent || 0);
+      const spent = Math.round(rawSpent * 100) / 100;
       return {
         ...r,
         excluded,
@@ -68,44 +86,21 @@ export async function GET(req: NextRequest) {
         a.name.localeCompare(b.name),
     );
 
-  const otherRows = db
-    .prepare(
-      `SELECT c.id AS category_id, c.name, c.icon, c.kind, c.color,
-              COALESCE((
-                SELECT SUM(
-                  CASE
-                    WHEN c.kind = 'income' AND t.amount > 0 THEN t.amount
-                    WHEN c.kind = 'transfer' THEN ABS(t.amount)
-                    ELSE 0
-                  END
-                )
-                FROM ledger.transactions t
-                WHERE t.category_id = c.id AND ${dateSql} AND ${LEAF_TX_SQL}
-              ), 0) AS amount
-       FROM categories c
-       WHERE c.kind IN ('income', 'transfer')
-       ORDER BY amount DESC, c.name`,
-    )
-    .all(...dateArgs) as {
-    category_id: number;
-    name: string;
-    icon: string;
-    kind: string;
-    color: string;
-    amount: number;
-  }[];
-
   const mapOther = (kind: "income" | "transfer") =>
-    otherRows
+    allCats
       .filter((r) => r.kind === kind)
-      .map((r) => ({
-        category_id: r.category_id,
-        name: r.name,
-        icon: r.icon,
-        kind: r.kind,
-        color: r.color,
-        amount: Math.round(Number(r.amount) * 100) / 100,
-      }))
+      .map((r) => {
+        const agg = aggByCat.get(r.category_id);
+        const raw = kind === "income" ? agg?.income_amount : agg?.transfer_amount;
+        return {
+          category_id: r.category_id,
+          name: r.name,
+          icon: r.icon,
+          kind: r.kind,
+          color: r.color,
+          amount: Math.round(Number(raw || 0) * 100) / 100,
+        };
+      })
       .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
 
   return NextResponse.json({

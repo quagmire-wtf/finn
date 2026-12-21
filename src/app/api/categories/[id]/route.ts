@@ -47,12 +47,94 @@ export async function GET(
   const monthlyBudget = Number(budgetRow?.amount) || 0;
   const budget = Math.round(monthlyBudget * scale * 100) / 100;
 
+  const partsRaw = String(req.nextUrl.searchParams.get("parts") || "all").toLowerCase();
+  const wantHistory = partsRaw === "all" || partsRaw === "history";
+  const wantPeriod = partsRaw === "all" || partsRaw === "period";
+
   const amountExpr =
     category.kind === "income"
       ? "CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END"
       : category.kind === "transfer"
         ? "ABS(t.amount)"
         : "CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END";
+
+  const categoryOut = {
+    ...category,
+    excluded: !!category.excluded,
+    notes: String(category.notes || ""),
+  };
+
+  let months: { key: string; label: string; spent: number }[] | undefined;
+  let years: { year: string; spent: number; avg: number }[] | undefined;
+
+  if (wantHistory) {
+    // Full history chart: earliest activity for this category to current month.
+    // Single GROUP BY scan feeds both monthly bars and yearly totals/averages.
+    const monthRows = db
+      .prepare(
+        `SELECT substr(t.date, 1, 7) AS month,
+                COALESCE(SUM(${amountExpr}), 0) AS spent
+         FROM ledger.transactions t
+         WHERE t.category_id = ? AND ${LEAF_TX_SQL}
+         GROUP BY substr(t.date, 1, 7)
+         ORDER BY month`,
+      )
+      .all(id) as { month: string; spent: number }[];
+
+    const byMonth = new Map(monthRows.map((r) => [r.month, r.spent]));
+    months = [];
+    const now = new Date();
+    const endKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const startKey = monthRows[0]?.month || endKey;
+    const cursor = new Date(
+      Number(startKey.slice(0, 4)),
+      Number(startKey.slice(5, 7)) - 1,
+      1,
+    );
+    const end = new Date(Number(endKey.slice(0, 4)), Number(endKey.slice(5, 7)) - 1, 1);
+    // Guard runaway loops if dates are malformed.
+    for (let i = 0; i < 600 && cursor <= end; i++) {
+      const key = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, "0")}`;
+      months.push({
+        key,
+        label: formatPeriodMonth(key, { ...dateFormat, year: "2-digit" }),
+        spent: Math.round((byMonth.get(key) || 0) * 100) / 100,
+      });
+      cursor.setMonth(cursor.getMonth() + 1);
+    }
+
+    // Derive yearly totals & active-month averages directly from monthRows (zero extra SQL).
+    const byYear = new Map<string, { spent: number; activeMonths: number }>();
+    for (const r of monthRows) {
+      const yr = String(r.month || "").slice(0, 4);
+      if (!/^\d{4}$/.test(yr)) continue;
+      const cur = byYear.get(yr) || { spent: 0, activeMonths: 0 };
+      cur.spent += Number(r.spent || 0);
+      cur.activeMonths += 1;
+      byYear.set(yr, cur);
+    }
+    years = [...byYear.entries()]
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .slice(0, 6)
+      .map(([year, v]) => {
+        const spent = Math.round(v.spent * 100) / 100;
+        const active = Math.max(1, v.activeMonths);
+        return {
+          year,
+          spent,
+          avg: Math.round((spent / active) * 100) / 100,
+        };
+      });
+  }
+
+  if (!wantPeriod) {
+    return NextResponse.json({
+      category: categoryOut,
+      monthly_budget: monthlyBudget,
+      months: months || [],
+      years: years || [],
+    });
+  }
 
   const spentRow = db
     .prepare(
@@ -61,76 +143,6 @@ export async function GET(
        WHERE t.category_id = ? AND ${dateSql} AND ${LEAF_TX_SQL}`,
     )
     .get(id, ...dateArgs) as { spent: number };
-
-  // Full history chart: earliest activity for this category → current month
-  // (not limited to the selected period; MonthBars scrolls horizontally).
-  const monthRows = db
-    .prepare(
-      `SELECT substr(t.date, 1, 7) AS month,
-              COALESCE(SUM(${amountExpr}), 0) AS spent
-       FROM ledger.transactions t
-       WHERE t.category_id = ? AND ${LEAF_TX_SQL}
-       GROUP BY substr(t.date, 1, 7)
-       ORDER BY month`,
-    )
-    .all(id) as { month: string; spent: number }[];
-
-  const byMonth = new Map(monthRows.map((r) => [r.month, r.spent]));
-  const months: { key: string; label: string; spent: number }[] = [];
-  const now = new Date();
-  const endKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  const startKey = monthRows[0]?.month || endKey;
-  const cursor = new Date(
-    Number(startKey.slice(0, 4)),
-    Number(startKey.slice(5, 7)) - 1,
-    1,
-  );
-  const end = new Date(Number(endKey.slice(0, 4)), Number(endKey.slice(5, 7)) - 1, 1);
-  // Guard runaway loops if dates are malformed.
-  for (let i = 0; i < 600 && cursor <= end; i++) {
-    const key = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, "0")}`;
-    months.push({
-      key,
-      label: formatPeriodMonth(key, { ...dateFormat, year: "2-digit" }),
-      spent: Math.round((byMonth.get(key) || 0) * 100) / 100,
-    });
-    cursor.setMonth(cursor.getMonth() + 1);
-  }
-
-  const yearRows = db
-    .prepare(
-      `SELECT substr(t.date, 1, 4) AS year,
-              COALESCE(SUM(${amountExpr}), 0) AS spent,
-              COUNT(*) AS n
-       FROM ledger.transactions t
-       WHERE t.category_id = ? AND ${LEAF_TX_SQL}
-       GROUP BY substr(t.date, 1, 4)
-       ORDER BY year DESC
-       LIMIT 6`,
-    )
-    .all(id) as { year: string; spent: number; n: number }[];
-
-  const years = yearRows.map((y) => {
-    const spent = Math.round(y.spent * 100) / 100;
-    const monthsWithActivity = Math.max(
-      1,
-      new Set(
-        (
-          db
-            .prepare(
-              `SELECT DISTINCT substr(t.date, 1, 7) AS m FROM ledger.transactions t
-               WHERE t.category_id = ? AND substr(t.date, 1, 4) = ? AND ${LEAF_TX_SQL}`,
-            )
-            .all(id, y.year) as { m: string }[]
-        ).map((r) => r.m),
-      ).size,
-    );
-    return {
-      year: y.year,
-      spent,
-      avg: Math.round((spent / monthsWithActivity) * 100) / 100,
-    };
-  });
 
   const txCountRow = db
     .prepare(
@@ -214,11 +226,7 @@ export async function GET(
   );
 
   return NextResponse.json({
-    category: {
-      ...category,
-      excluded: !!category.excluded,
-      notes: String(category.notes || ""),
-    },
+    category: categoryOut,
     period,
     label: periodLabel(period, dateFormat),
     from: bounds.from,
@@ -228,8 +236,7 @@ export async function GET(
     budget,
     monthly_budget: monthlyBudget,
     spent: Math.round(spentRow.spent * 100) / 100,
-    months,
-    years,
+    ...(wantHistory ? { months, years } : {}),
     transaction_count: transactionCount,
     transactions: transactionsWithTags,
     limit: txLimit,

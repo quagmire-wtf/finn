@@ -38,6 +38,7 @@ import {
 } from "@/lib/tx-page-size";
 
 export type ThemePref = "light" | "auto" | "dark";
+export type TxRowLayoutPref = "stacked" | "compact";
 
 type Ctx = {
   theme: ThemePref;
@@ -52,8 +53,12 @@ type Ctx = {
   setDateFormat: (fmt: DateFormat) => void;
   txPageSize: TxPageSize;
   setTxPageSize: (n: TxPageSize) => void;
+  txRowLayout: TxRowLayoutPref;
+  setTxRowLayout: (l: TxRowLayoutPref) => void;
   askChatProvider: AskChatProvider;
   setAskChatProvider: (p: AskChatProvider) => void;
+  backTrackEnabled: boolean;
+  setBackTrackEnabled: (on: boolean) => void;
   refreshTheme: () => Promise<void>;
 };
 
@@ -70,8 +75,12 @@ const ThemeContext = createContext<Ctx>({
   setDateFormat: () => {},
   txPageSize: DEFAULT_TX_PAGE_SIZE,
   setTxPageSize: () => {},
+  txRowLayout: "stacked",
+  setTxRowLayout: () => {},
   askChatProvider: "builtin",
   setAskChatProvider: () => {},
+  backTrackEnabled: true,
+  setBackTrackEnabled: () => {},
   refreshTheme: async () => {},
 });
 
@@ -94,8 +103,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   );
   const [dateFormat, setDateFormatState] = useState<DateFormat>(DEFAULT_DATE_FORMAT);
   const [txPageSize, setTxPageSizeState] = useState<TxPageSize>(DEFAULT_TX_PAGE_SIZE);
+  const [txRowLayout, setTxRowLayoutState] = useState<TxRowLayoutPref>("stacked");
   const [askChatProvider, setAskChatProviderState] =
     useState<AskChatProvider>("builtin");
+  const [backTrackEnabled, setBackTrackEnabledState] = useState(true);
 
   const refreshTheme = useCallback(async () => {
     try {
@@ -110,13 +121,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       const nextAskChat = parseAskChatProvider(data.prefs?.askChatProvider);
       const nextDateFormat = parseDateFormat(data.prefs?.dateFormat);
       const nextTxPageSize = parseTxPageSize(data.prefs?.txPageSize);
+      const nextTxRowLayout: TxRowLayoutPref =
+        data.prefs?.txRowLayout === "compact" ? "compact" : "stacked";
       setThemeState(next);
       setFontSizeState(nextSize);
       setTableDensityState(nextDensity);
       setExcludedCategoryColorState(nextExcluded);
       setDateFormatState(nextDateFormat);
       setTxPageSizeState(nextTxPageSize);
+      setTxRowLayoutState(nextTxRowLayout);
       setAskChatProviderState(nextAskChat);
+      setBackTrackEnabledState(data.prefs?.backTrackEnabled !== false);
       applyTheme(next);
       applyFontSizeStop(nextSize);
       applyTableDensity(nextDensity);
@@ -133,6 +148,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       setDateFormatState(DEFAULT_DATE_FORMAT);
       setTableDensityState(DEFAULT_TABLE_DENSITY);
       setTxPageSizeState(DEFAULT_TX_PAGE_SIZE);
+      setTxRowLayoutState("stacked");
       setAskChatProviderState("builtin");
     }
   }, []);
@@ -168,8 +184,16 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     setTxPageSizeState(parseTxPageSize(n));
   }, []);
 
+  const setTxRowLayout = useCallback((l: TxRowLayoutPref) => {
+    setTxRowLayoutState(l === "compact" ? "compact" : "stacked");
+  }, []);
+
   const setAskChatProvider = useCallback((p: AskChatProvider) => {
     setAskChatProviderState(parseAskChatProvider(p));
+  }, []);
+
+  const setBackTrackEnabled = useCallback((on: boolean) => {
+    setBackTrackEnabledState(on);
   }, []);
 
   useEffect(() => {
@@ -199,8 +223,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         setDateFormat,
         txPageSize,
         setTxPageSize,
+        txRowLayout,
+        setTxRowLayout,
         askChatProvider,
         setAskChatProvider,
+        backTrackEnabled,
+        setBackTrackEnabled,
         refreshTheme,
       }}
     >

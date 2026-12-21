@@ -13,6 +13,7 @@ import {
   isAccountArchived,
   isAccountSyncTransactionsEnabled,
   listSimplefinTransactionSyncBridgeIds,
+  relinkSimplefinAccount,
   replaceAccountHoldings,
   setSetting,
   type HoldingInput,
@@ -43,6 +44,8 @@ const WINDOW_OVERLAP_DAYS = 5;
 const DAILY_REQUEST_SOFT = 20;
 const DAILY_REQUEST_HARD = 24;
 const REQ_LOG_KEY = "simplefin_req_log";
+/** Last unfiltered re-link pass (epoch sec); throttles the extra Bridge request. */
+const RELINK_KEY = "simplefin_relink_at";
 
 /** Calendar day in local timezone from epoch ms. */
 function localDay(ms: number) {
@@ -1005,17 +1008,21 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
   const bridgeErrors: SimplefinBridgeError[] = [];
   const warnings: string[] = [];
 
-  // Labels come from the same /accounts payloads as transactions (no extra balances-only hit).
-  for (const [start, end] of windows) {
-    // Stay under Bridge's recommended ~45-day range (hard cap is 90).
-    const span = end - start;
-    const safeEnd = span > MAX_SPAN_DAYS * DAY ? start + MAX_SPAN_DAYS * DAY : end;
-    const data = await fetchAccounts(accessUrl, start, safeEnd, accountFilter);
+  const returnedBridgeIds = new Set<string>();
+  const relinkedNames: string[] = [];
+
+  /**
+   * Import one /accounts payload. With `relinkStale`, only Bridge accounts that replace a
+   * vanished link (reconnect issued new ids) are adopted; every other account is ignored.
+   */
+  const ingest = (data: SfAccountSet, relinkStale?: Set<string>) => {
     bridgeErrors.push(...collectBridgeErrors(data));
-    applyConnectionLabels(data);
+    // Labels come from the same /accounts payloads as transactions (no extra balances-only hit).
+    if (!relinkStale) applyConnectionLabels(data);
     const accounts: SfAccount[] = Array.isArray(data?.accounts) ? data.accounts : [];
     const connections = connectionsMap(data);
     for (const acct of accounts) {
+      if (acct.id) returnedBridgeIds.add(String(acct.id));
       const accountName = String(acct.name || "Account");
       const conn = acct.conn_id ? connections.get(String(acct.conn_id)) : undefined;
       const bankName = connectionLabel(acct, connections) || accountName;
@@ -1025,6 +1032,17 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
         domainFromUrl(acct.org?.url) ||
         "";
       const externalId = acct.id ? `sf:${acct.id}` : null;
+      if (relinkStale) {
+        if (!externalId) continue;
+        const relinked = relinkSimplefinAccount({
+          newExternalId: externalId,
+          providerName: accountName,
+          bankName,
+          staleBridgeIds: relinkStale,
+        });
+        if (!relinked) continue;
+        relinkedNames.push(relinked.name);
+      }
       if (
         findArchivedAccount({
           external_id: externalId,
@@ -1124,6 +1142,36 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
       }
     }
     accountsSeen = Math.max(accountsSeen, accountIds.size);
+  };
+
+  for (const [start, end] of windows) {
+    // Stay under Bridge's recommended ~45-day range (hard cap is 90).
+    const span = end - start;
+    const safeEnd = span > MAX_SPAN_DAYS * DAY ? start + MAX_SPAN_DAYS * DAY : end;
+    ingest(await fetchAccounts(accessUrl, start, safeEnd, accountFilter));
+  }
+
+  // A filtered request silently drops ids Bridge no longer knows (e.g. after deleting and
+  // re-adding a connection). Pull once unfiltered so those Finn rows can adopt the new ids.
+  const missingBridgeIds = (accountFilter || []).filter((id) => !returnedBridgeIds.has(id));
+  if (missingBridgeIds.length) {
+    const lastRelink = Number(getSetting(RELINK_KEY, "0")) || 0;
+    const minGap = source === "cron" ? DAY : 600;
+    const budget = source === "cron" ? DAILY_REQUEST_SOFT : DAILY_REQUEST_HARD;
+    if (now - lastRelink >= minGap && simplefinRequestCount24h() < budget) {
+      setSetting(RELINK_KEY, String(now));
+      ingest(
+        await fetchAccounts(accessUrl, now - WINDOW_DAYS * DAY, now + DAY),
+        new Set(missingBridgeIds),
+      );
+    }
+  }
+  if (relinkedNames.length) {
+    warnings.push(
+      sanitizeSimplefinMessage(
+        `Re-linked ${relinkedNames.join(", ")} to ${relinkedNames.length === 1 ? "its" : "their"} reconnected SimpleFIN account${relinkedNames.length === 1 ? "" : "s"}.`,
+      ),
+    );
   }
 
   const reconciled = reconcilePendingTransactions(seenExternalIds, syncedAccountNames);

@@ -38,28 +38,48 @@ export async function GET() {
       .get() as { n: number }
   ).n;
 
-  const topCategories = db
+  const monthCatSpentRows = db
     .prepare(
-      `SELECT c.id, c.name, c.icon,
-              COALESCE(b.amount, 0) AS threshold,
-              COALESCE((
-                SELECT SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END)
-                FROM ledger.transactions t
-                WHERE t.category_id = c.id AND substr(t.date, 1, 7) = ?
-                  AND ${LEAF_TX_SQL}
-              ), 0) AS spent
-       FROM categories c
-       LEFT JOIN budgets b ON b.category_id = c.id
-       WHERE c.kind = 'expense' AND COALESCE(c.excluded, 0) = 0
-       ORDER BY spent DESC, c.sort, c.name`,
+      `SELECT t.category_id,
+              SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END) AS spent
+       FROM ledger.transactions t
+       WHERE substr(t.date, 1, 7) = ?
+         AND t.category_id IS NOT NULL
+         AND ${LEAF_TX_SQL}
+       GROUP BY t.category_id`,
     )
-    .all(month) as {
-    id: number;
-    name: string;
-    icon: string;
-    threshold: number;
-    spent: number;
-  }[];
+    .all(month) as { category_id: number; spent: number }[];
+  const monthSpentByCat = new Map(
+    monthCatSpentRows.map((r) => [r.category_id, Number(r.spent || 0)]),
+  );
+
+  const topCategories = (
+    db
+      .prepare(
+        `SELECT c.id, c.name, c.icon, c.sort,
+                COALESCE(b.amount, 0) AS threshold
+         FROM categories c
+         LEFT JOIN budgets b ON b.category_id = c.id
+         WHERE c.kind = 'expense' AND COALESCE(c.excluded, 0) = 0
+         ORDER BY c.sort, c.name`,
+      )
+      .all() as {
+      id: number;
+      name: string;
+      icon: string;
+      sort: number;
+      threshold: number;
+    }[]
+  )
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      icon: c.icon,
+      threshold: c.threshold,
+      spent: monthSpentByCat.get(c.id) || 0,
+      sort: c.sort,
+    }))
+    .sort((a, b) => b.spent - a.spent || a.sort - b.sort || a.name.localeCompare(b.name));
 
   const reviewTotal = (
     db

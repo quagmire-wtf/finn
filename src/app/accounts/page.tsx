@@ -42,6 +42,7 @@ import {
   isManualAccount,
   type AccountType,
 } from "@/lib/account-types";
+import { noteBackTrack } from "@/lib/back-track";
 import { dispatchAccountsChanged, readStorage, writeStorage } from "@/lib/brand";
 import { money } from "@/lib/format";
 import { accountCardSurfaceStyle, DEFAULT_TAG_COLOR, normalizeTagColor } from "@/lib/tag-colors";
@@ -359,7 +360,13 @@ function AccountCard({
           <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4 text-foreground">
             <div className="flex flex-wrap items-center gap-2">
               <Button asChild type="button" size="sm" variant="outline" className="text-foreground">
-                <Link href={accountTxHref(account.name)} onClick={(e) => e.stopPropagation()}>
+                <Link
+                  href={accountTxHref(account.name)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    noteBackTrack({ context: account.name });
+                  }}
+                >
                   {account.tx_count} tx{account.tx_count === 1 ? "" : "s"}
                 </Link>
               </Button>
@@ -420,7 +427,13 @@ function AccountCard({
           <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4 text-foreground">
             <div className="flex flex-wrap items-center gap-2">
               <Button asChild type="button" size="sm" variant="outline" className="text-foreground">
-                <Link href={accountTxHref(account.name)} onClick={(e) => e.stopPropagation()}>
+                <Link
+                  href={accountTxHref(account.name)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    noteBackTrack({ context: account.name });
+                  }}
+                >
                   {account.tx_count} tx{account.tx_count === 1 ? "" : "s"}
                 </Link>
               </Button>

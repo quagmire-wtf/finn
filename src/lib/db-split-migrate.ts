@@ -17,6 +17,10 @@ const SETTINGS_TABLES = [
   "category_suggestion_cache",
   "balance_snapshots",
   "holdings",
+  "projection_scenario",
+  "projection_one_offs",
+  "projection_saved_scenarios",
+  "projection_saved_one_offs",
 ] as const;
 
 const LEDGER_TABLES = ["transactions", "transaction_tags", "duplicate_findings"] as const;

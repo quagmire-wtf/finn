@@ -18,6 +18,7 @@ import {
   ChevronDown,
   MessageSquare,
   TriangleAlert,
+  TrendingUp,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
@@ -38,6 +39,7 @@ import {
   readStorage,
   writeStorage,
 } from "@/lib/brand";
+import { BackTrackBar } from "@/components/BackTrack";
 import { FinnLogo } from "@/components/FinnLogo";
 import { FinnVanityComponent } from "@/components/FinnVanityComponent";
 import { AskSidebar } from "@/components/ask/AskSidebar";
@@ -50,6 +52,7 @@ import {
   runSimplefinSync,
   subscribeSimplefinSync,
 } from "@/lib/simplefin-sync";
+import { skipNextBackTrack } from "@/lib/back-track";
 import { cn } from "@/lib/utils";
 
 type NavItem = {
@@ -67,6 +70,7 @@ const PRIMARY_NAV_TOP = [
 const PRIMARY_NAV_BOTTOM = [
   { href: "/accounts", label: "Accounts", icon: Wallet },
   { href: "/investments", label: "Investments", icon: LineChart },
+  { href: "/projections", label: "Projections", icon: TrendingUp },
   { href: "/rules", label: "Rules", icon: ListOrdered },
   { href: "/recurrings", label: "Recurrings", icon: Repeat },
 ];
@@ -284,6 +288,8 @@ function NavLinks({
             key={item.href}
             href={item.href}
             onClick={() => {
+              // Primary nav is a fresh visit, not a drill-down; no Back Track.
+              skipNextBackTrack();
               onLinkStart?.(item.href);
               onNavigate?.();
             }}
@@ -403,7 +409,7 @@ function SidebarBody({
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadAccounts = useCallback(async () => {
-    const data = await fetch("/api/accounts").then((r) => r.json());
+    const data = await fetch("/api/accounts?light=1").then((r) => r.json());
     setAccounts(data.accounts || []);
   }, []);
 
@@ -801,7 +807,10 @@ export function Shell({
           </div>
         </header>
 
+        <BackTrackBar />
+
         <main
+          data-finn-scroll-root={fill ? undefined : ""}
           className={cn(
             "min-h-0 w-full flex-1",
             fill

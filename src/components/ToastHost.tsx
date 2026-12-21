@@ -61,7 +61,7 @@ function ToastCard({
     <div
       role="status"
       className={cn(
-        "pointer-events-auto flex max-w-[80vw] items-center gap-2.5 rounded-full border px-3.5 py-2.5 text-[0.8125rem] font-medium shadow-[0_10px_30px_rgba(16,24,40,0.14)]",
+        "pointer-events-auto flex w-[70vw] items-center gap-2.5 rounded-full border px-3.5 py-2.5 text-[0.8125rem] font-medium shadow-[0_10px_30px_rgba(16,24,40,0.14)]",
         "animate-[toast-in_180ms_ease-out]",
         ui.wrap,
       )}

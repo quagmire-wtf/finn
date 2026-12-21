@@ -25,6 +25,8 @@ export type FlowNode = {
   categoryId?: number | null;
   /** Category color for Sankey node / link fills. */
   color?: string | null;
+  /** Expense category marked excluded (only present when excluded spend is included). */
+  excluded?: boolean;
 };
 
 export type FlowBarGrain = "day" | "month";
@@ -272,10 +274,11 @@ export function loadDashboardFlows(
     nextId += 1;
     expenseNodes.push({
       id: nextId,
-      name: r.excluded ? `${r.name} (excluded)` : r.name,
+      name: r.name,
       amount: spent,
       categoryId,
       color: r.color || null,
+      excluded: Boolean(r.excluded),
     });
   }
 

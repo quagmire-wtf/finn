@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Loader2, RotateCcw, ScanSearch, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Loader2, RotateCcw, ScanSearch, Search, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { money } from "@/lib/format";
 import { toast } from "@/lib/toast";
@@ -495,12 +496,126 @@ function DuplicatesSection() {
   );
 }
 
+type TrashSortKey = "date" | "title" | "amount" | "account" | "source" | "days" | "id";
+type SortDir = "asc" | "desc";
+
+/** Text columns start A→Z; numeric/date columns start largest/newest first. */
+const TRASH_SORT_DEFAULT_DIR: Record<TrashSortKey, SortDir> = {
+  date: "desc",
+  title: "asc",
+  amount: "desc",
+  account: "asc",
+  source: "asc",
+  days: "asc",
+  id: "desc",
+};
+
+function compareTrash(a: TrashTx, b: TrashTx, key: TrashSortKey): number {
+  switch (key) {
+    case "date":
+      return a.date.localeCompare(b.date);
+    case "title":
+      return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+    case "amount":
+      return a.amount - b.amount;
+    case "account":
+      return (a.account || "").localeCompare(b.account || "", undefined, { sensitivity: "base" });
+    case "source":
+      return sourceLabel(trashSource(a.external_id)).localeCompare(
+        sourceLabel(trashSource(b.external_id)),
+      );
+    case "days":
+      return a.days_remaining - b.days_remaining;
+    case "id":
+      return a.id - b.id;
+  }
+}
+
+function trashMatchesQuery(row: TrashTx, query: string) {
+  const raw = query.trim().toLowerCase();
+  if (!raw) return true;
+  const amountNeedle = raw.replace(/[$,\s]/g, "").replace(/^-/, "");
+  const haystack = [
+    row.title,
+    row.notes,
+    row.account,
+    row.category_name,
+    row.date,
+    sourceLabel(trashSource(row.external_id)),
+  ];
+  if (haystack.some((v) => String(v || "").toLowerCase().includes(raw))) return true;
+  if (/^\d*\.?\d*$/.test(amountNeedle) && /\d/.test(amountNeedle)) {
+    if (Math.abs(row.amount).toFixed(2).includes(amountNeedle)) return true;
+  }
+  return false;
+}
+
+function TrashSortHeader({
+  label,
+  sortKey,
+  active,
+  dir,
+  align = "left",
+  onSort,
+}: {
+  label: string;
+  sortKey: TrashSortKey;
+  active: TrashSortKey;
+  dir: SortDir;
+  align?: "left" | "right";
+  onSort: (key: TrashSortKey) => void;
+}) {
+  const isActive = active === sortKey;
+  const Icon = dir === "asc" ? ArrowUp : ArrowDown;
+  return (
+    <th
+      className={cn("px-2 py-2 font-medium", align === "right" && "text-right")}
+      aria-sort={isActive ? (dir === "asc" ? "ascending" : "descending") : "none"}
+    >
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        className={cn(
+          "inline-flex items-center gap-1 transition-colors hover:text-foreground",
+          isActive ? "text-foreground" : "text-muted-foreground",
+        )}
+      >
+        {label}
+        {isActive ? <Icon className="size-3 opacity-70" aria-hidden /> : null}
+      </button>
+    </th>
+  );
+}
+
 function TrashSection() {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<TrashResult | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [sortKey, setSortKey] = useState<TrashSortKey>("date");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
+
+  const onSort = (key: TrashSortKey) => {
+    if (key === sortKey) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+      return;
+    }
+    setSortKey(key);
+    setSortDir(TRASH_SORT_DEFAULT_DIR[key]);
+  };
+
+  const visibleRows = useMemo(() => {
+    const rows = (result?.rows || []).filter((r) => trashMatchesQuery(r, query));
+    const sign = sortDir === "asc" ? 1 : -1;
+    return rows.sort(
+      (a, b) =>
+        sign * compareTrash(a, b, sortKey) ||
+        b.deleted_at - a.deleted_at ||
+        b.id - a.id,
+    );
+  }, [result, query, sortKey, sortDir]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -534,12 +649,14 @@ function TrashSection() {
     });
   };
 
-  const allIds = result?.rows.map((r) => r.id) || [];
-  const allSelected = allIds.length > 0 && allIds.every((id) => selected.has(id));
-  const someSelected = !allSelected && allIds.some((id) => selected.has(id));
+  const allIds = visibleRows.map((r) => r.id);
+  // Hidden-by-search rows stay selected but are never acted on.
+  const selectedIds = allIds.filter((id) => selected.has(id));
+  const allSelected = allIds.length > 0 && selectedIds.length === allIds.length;
+  const someSelected = !allSelected && selectedIds.length > 0;
 
   const restoreSelected = async () => {
-    const ids = [...selected];
+    const ids = selectedIds;
     if (!ids.length) return;
     setBusy(true);
     setError(null);
@@ -563,7 +680,7 @@ function TrashSection() {
   };
 
   const purgeSelected = async () => {
-    const ids = [...selected];
+    const ids = selectedIds;
     if (!ids.length) return;
     if (
       !window.confirm(
@@ -634,24 +751,52 @@ function TrashSection() {
             <Button
               type="button"
               size="sm"
-              disabled={busy || selected.size === 0}
+              disabled={busy || selectedIds.length === 0}
               onClick={() => void restoreSelected()}
             >
               {busy ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
-              Restore ({selected.size.toLocaleString()})
+              Restore ({selectedIds.length.toLocaleString()})
             </Button>
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="border-bad text-bad hover:bg-bad/10"
-              disabled={busy || selected.size === 0}
+              disabled={busy || selectedIds.length === 0}
               onClick={() => void purgeSelected()}
             >
               <Trash2 className="size-4" />
               Delete forever
             </Button>
+            <div className="relative ml-auto w-full sm:w-72">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className={cn(
+                  "finn-search-input h-8 rounded-lg border-border/90 bg-background pl-8 text-[0.8125rem] shadow-[0_1px_2px_rgba(16,24,40,0.05)]",
+                  query ? "pr-8" : "pr-2.5",
+                )}
+                placeholder="Search trash"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Search trash by title, account, category, notes, date, or amount"
+              />
+              {query ? (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                  onClick={() => setQuery("")}
+                >
+                  <X className="size-3.5" />
+                </button>
+              ) : null}
+            </div>
           </div>
+          {query ? (
+            <p className="text-xs text-muted-foreground">
+              Showing {visibleRows.length.toLocaleString()} of {result.rows.length.toLocaleString()}
+            </p>
+          ) : null}
 
           <div className="overflow-x-auto rounded-xl border border-border">
             <table className="w-full min-w-[44rem] border-collapse text-left text-sm">
@@ -667,17 +812,31 @@ function TrashSection() {
                       aria-label="Select all trash rows"
                     />
                   </th>
-                  <th className="px-2 py-2 font-medium">Date</th>
-                  <th className="px-2 py-2 font-medium">Title</th>
-                  <th className="px-2 py-2 text-right font-medium">Amount</th>
-                  <th className="px-2 py-2 font-medium">Account</th>
-                  <th className="px-2 py-2 font-medium">Source</th>
-                  <th className="px-2 py-2 font-medium">Days left</th>
-                  <th className="px-2 py-2 font-medium">Id</th>
+                  <TrashSortHeader label="Date" sortKey="date" active={sortKey} dir={sortDir} onSort={onSort} />
+                  <TrashSortHeader label="Title" sortKey="title" active={sortKey} dir={sortDir} onSort={onSort} />
+                  <TrashSortHeader
+                    label="Amount"
+                    sortKey="amount"
+                    active={sortKey}
+                    dir={sortDir}
+                    align="right"
+                    onSort={onSort}
+                  />
+                  <TrashSortHeader label="Account" sortKey="account" active={sortKey} dir={sortDir} onSort={onSort} />
+                  <TrashSortHeader label="Source" sortKey="source" active={sortKey} dir={sortDir} onSort={onSort} />
+                  <TrashSortHeader label="Days left" sortKey="days" active={sortKey} dir={sortDir} onSort={onSort} />
+                  <TrashSortHeader label="Id" sortKey="id" active={sortKey} dir={sortDir} onSort={onSort} />
                 </tr>
               </thead>
               <tbody>
-                {result.rows.map((row) => {
+                {visibleRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-3 py-6 text-center text-sm text-muted-foreground">
+                      No trashed transactions match “{query.trim()}”.
+                    </td>
+                  </tr>
+                ) : null}
+                {visibleRows.map((row) => {
                   const checked = selected.has(row.id);
                   return (
                     <tr

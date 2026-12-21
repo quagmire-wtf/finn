@@ -850,6 +850,7 @@ export function loadPossibleDuplicateIds(): Set<number> {
 
 export function annotateTransactionsWithPossibleDuplicate<T extends { id: number }>(
   rows: T[],
+  preloadedHints?: { possible: Set<number>; confirmed: Set<number> },
 ): (T & { possible_duplicate: boolean; duplicate_confirmed: boolean })[] {
   if (!rows.length) {
     return rows.map((row) => ({
@@ -858,7 +859,7 @@ export function annotateTransactionsWithPossibleDuplicate<T extends { id: number
       duplicate_confirmed: false,
     }));
   }
-  const { possible, confirmed } = loadDuplicateHintSets();
+  const { possible, confirmed } = preloadedHints ?? loadDuplicateHintSets();
   return rows.map((row) => ({
     ...row,
     possible_duplicate: possible.has(row.id),

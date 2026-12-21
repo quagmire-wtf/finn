@@ -255,12 +255,12 @@ export function SplitDbPanel({
     void (async () => {
       try {
         const [a, c, s, tg] = await Promise.all([
-          fetch("/api/accounts?include_archived=1").then((r) => r.json()),
+          fetch("/api/accounts?include_archived=1&light=1").then((r) => r.json()),
           fetch("/api/categories").then((r) => r.json()),
           fetch("/api/settings")
             .then((r) => r.json())
             .catch(() => ({})),
-          fetch("/api/tags")
+          fetch("/api/tags?light=1")
             .then((r) => r.json())
             .catch(() => ({ tags: [] })),
         ]);

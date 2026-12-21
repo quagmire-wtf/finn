@@ -8,37 +8,53 @@ export const runtime = "nodejs";
 
 export type TagWithSpend = Tag & { spent: number };
 
+async function listTagsLight(): Promise<{ tags: Tag[] }> {
+  const db = getDb();
+  const tags = db
+    .prepare("SELECT id, name, color FROM tags ORDER BY lower(name) ASC")
+    .all() as Tag[];
+  return { tags };
+}
+
 async function listTags(req?: NextRequest): Promise<{ tags: TagWithSpend[] }> {
   const db = getDb();
   const period = parsePeriodParams(req?.nextUrl.searchParams ?? new URLSearchParams());
   const { sql: dateSql, args: dateArgs } = periodSql(period, "t.date");
 
-  const tags = db
+  // Single-pass period scan joined with transaction_tags, then merged onto all tags.
+  const aggRows = db
     .prepare(
-      `SELECT tg.id, tg.name, tg.color,
+      `SELECT tt.tag_id,
               ROUND(COALESCE(SUM(ABS(t.amount)), 0) * 100) / 100 AS spent
-       FROM tags tg
-       LEFT JOIN ledger.transaction_tags tt ON tt.tag_id = tg.id
-       LEFT JOIN ledger.transactions t
-         ON t.id = tt.transaction_id
-        AND ${LEAF_TX_SQL}
-        AND ${dateSql}
-       GROUP BY tg.id
-       ORDER BY spent DESC, lower(tg.name) ASC`,
+       FROM ledger.transactions t
+       JOIN ledger.transaction_tags tt ON tt.transaction_id = t.id
+       WHERE ${dateSql}
+         AND ${LEAF_TX_SQL}
+       GROUP BY tt.tag_id`,
     )
-    .all(...dateArgs) as TagWithSpend[];
+    .all(...dateArgs) as { tag_id: number; spent: number }[];
+  const spentByTag = new Map(aggRows.map((r) => [r.tag_id, Number(r.spent || 0)]));
 
-  return {
-    tags: tags.map((t) => ({
+  const allTags = db
+    .prepare("SELECT id, name, color FROM tags ORDER BY lower(name) ASC")
+    .all() as Tag[];
+
+  const tags: TagWithSpend[] = allTags
+    .map((t) => ({
       id: t.id,
       name: t.name,
       color: t.color,
-      spent: Math.round(Number(t.spent || 0) * 100) / 100,
-    })),
-  };
+      spent: Math.round((spentByTag.get(t.id) || 0) * 100) / 100,
+    }))
+    .sort((a, b) => b.spent - a.spent || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+
+  return { tags };
 }
 
 export async function GET(req: NextRequest) {
+  if (req.nextUrl.searchParams.get("light") === "1") {
+    return NextResponse.json(await listTagsLight());
+  }
   return NextResponse.json(await listTags(req));
 }
 

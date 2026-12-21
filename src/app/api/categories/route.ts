@@ -26,8 +26,35 @@ function parseColor(raw: unknown, fallback = DEFAULT_TAG_COLOR): string | { erro
   return color;
 }
 
-export async function GET() {
-  const categories = getDb()
+export async function GET(req: NextRequest) {
+  const includeBudgets = req.nextUrl.searchParams.get("include_budgets") === "1";
+  const db = getDb();
+  if (includeBudgets) {
+    const rows = db
+      .prepare(
+        `SELECT c.*, COALESCE(b.amount, 0) AS monthly_budget
+         FROM categories c
+         LEFT JOIN budgets b ON b.category_id = c.id
+         ORDER BY c.sort, c.name`,
+      )
+      .all() as (Category & { monthly_budget: number })[];
+    return NextResponse.json({
+      categories: rows.map((c) => {
+        const excluded = !!c.excluded;
+        return {
+          ...c,
+          excluded,
+          notes: String(c.notes || ""),
+          monthly_budget:
+            c.kind === "expense" && !excluded
+              ? Math.round(Number(c.monthly_budget || 0) * 100) / 100
+              : 0,
+        };
+      }),
+    });
+  }
+
+  const categories = db
     .prepare("SELECT * FROM categories ORDER BY sort, name")
     .all() as Category[];
   return NextResponse.json({

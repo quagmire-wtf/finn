@@ -16,6 +16,18 @@ import { LEAF_TX_SQL } from "@/lib/tx-splits";
 
 export const runtime = "nodejs";
 
+function listAccountsLight(includeArchived: boolean) {
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT a.*
+       FROM accounts a
+       WHERE (? = 1 OR a.archived = 0)
+       ORDER BY a.archived ASC, a.sort, a.name`,
+    )
+    .all(includeArchived ? 1 : 0) as Account[];
+}
+
 function listAccounts(includeArchived: boolean) {
   const db = getDb();
   // Pick up any new transaction account strings that never hit ensureAccount.
@@ -32,24 +44,39 @@ function listAccounts(includeArchived: boolean) {
   // Collapse rename/sync duplicates (idempotent).
   dedupeSimplefinAliases();
 
-  const accounts = db
+  // Single-pass GROUP BY over leaf transactions instead of 2N correlated subqueries.
+  const statsRows = db
     .prepare(
-      `SELECT a.*,
-              COALESCE((SELECT COUNT(*) FROM ledger.transactions t WHERE t.account = a.name AND ${LEAF_TX_SQL}), 0) AS tx_count,
-              COALESCE((SELECT SUM(t.amount) FROM ledger.transactions t WHERE t.account = a.name AND ${LEAF_TX_SQL}), 0) AS tx_sum
-       FROM accounts a
-       WHERE (? = 1 OR a.archived = 0)
-       ORDER BY a.archived ASC, a.sort, a.name`,
+      `SELECT t.account, COUNT(*) AS tx_count, COALESCE(SUM(t.amount), 0) AS tx_sum
+       FROM ledger.transactions t
+       WHERE ${LEAF_TX_SQL}
+       GROUP BY t.account`,
     )
-    .all(includeArchived ? 1 : 0) as (Account & { tx_count: number; tx_sum: number })[];
+    .all() as { account: string; tx_count: number; tx_sum: number }[];
+  const statsByName = new Map(statsRows.map((r) => [r.account, r]));
 
-  return accounts;
+  const rows = listAccountsLight(includeArchived);
+  return rows.map((a) => {
+    const st = statsByName.get(a.name);
+    return {
+      ...a,
+      tx_count: Number(st?.tx_count || 0),
+      tx_sum: Number(st?.tx_sum || 0),
+    };
+  });
 }
 
 export async function GET(req: NextRequest) {
   const includeArchived =
     req.nextUrl.searchParams.get("include_archived") === "1" ||
     req.nextUrl.searchParams.get("archived") === "1";
+  const light = req.nextUrl.searchParams.get("light") === "1";
+
+  if (light) {
+    return NextResponse.json({
+      accounts: listAccountsLight(includeArchived),
+    });
+  }
 
   return NextResponse.json({
     accounts: listAccounts(includeArchived),

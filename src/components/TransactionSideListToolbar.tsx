@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { noteBackTrack } from "@/lib/back-track";
 import { money } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -15,6 +16,8 @@ export function TransactionSideListToolbar({
   query,
   onQueryChange,
   openHref,
+  openContext,
+  openReturnHref,
 }: {
   title: string;
   /** Extra count text after the title (e.g. " · 12" or " · 3 match · 40 loaded"). */
@@ -24,6 +27,10 @@ export function TransactionSideListToolbar({
   query: string;
   onQueryChange: (next: string) => void;
   openHref?: string | null;
+  /** Back Track breadcrumb for this panel (e.g. the category name). */
+  openContext?: string | null;
+  /** Back Track return URL when the page doesn't keep this panel in the address bar. */
+  openReturnHref?: string | null;
 }) {
   return (
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -45,7 +52,12 @@ export function TransactionSideListToolbar({
       <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
         {openHref ? (
           <Button asChild variant="outline" size="sm" className="h-8 shrink-0">
-            <Link href={openHref}>Open in Transactions</Link>
+            <Link
+              href={openHref}
+              onClick={() => noteBackTrack({ context: openContext, returnHref: openReturnHref })}
+            >
+              Open in Transactions
+            </Link>
           </Button>
         ) : null}
         <div className="relative w-full sm:w-[16rem]">

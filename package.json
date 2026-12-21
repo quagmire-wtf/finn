@@ -1,6 +1,6 @@
 {
   "name": "finn",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "license": "MIT",
   "description": "Finn: personal finance desk: ledger, budgets, and Quorum-style AI chat.",
@@ -8,7 +8,8 @@
     "dev": "next dev -p 1688",
     "build": "next build",
     "start": "next start -H 0.0.0.0 -p 1688",
-    "lint": "next lint"
+    "lint": "next lint",
+    "prepare": "git config core.hooksPath .githooks 2>/dev/null && chmod +x .githooks/post-commit || true"
   },
   "dependencies": {
     "@simplewebauthn/browser": "^13.3.0",

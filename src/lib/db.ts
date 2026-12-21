@@ -21,6 +21,7 @@ const globalForDb = globalThis as unknown as {
   __finnSettingsPath?: string;
   __finnLedgerPath?: string;
   __finnLedgerAttached?: boolean;
+  __finnInitKey?: string;
 };
 
 export function getSettingsPath() {
@@ -361,6 +362,19 @@ function ensureLedgerExtras(db: DatabaseSync) {
   }
   db.exec("CREATE INDEX IF NOT EXISTS tx_parent ON transactions(parent_id)");
   db.exec("CREATE INDEX IF NOT EXISTS tx_deleted_at ON transactions(deleted_at)");
+  // Composite & partial indexes for fast period scans, category breakdowns, and LEAF_TX_SQL checks.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS tx_active_parent ON transactions(parent_id) WHERE deleted_at IS NULL AND parent_id IS NOT NULL",
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS tx_active_date_id ON transactions(date DESC, id DESC) WHERE deleted_at IS NULL",
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS tx_active_cat_date ON transactions(category_id, date) WHERE deleted_at IS NULL",
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS tx_active_account ON transactions(account) WHERE deleted_at IS NULL",
+  );
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS transaction_tags (
@@ -368,6 +382,7 @@ function ensureLedgerExtras(db: DatabaseSync) {
       tag_id INTEGER NOT NULL,
       PRIMARY KEY (transaction_id, tag_id)
     );
+    CREATE INDEX IF NOT EXISTS tx_tags_tag ON transaction_tags(tag_id, transaction_id);
     CREATE TABLE IF NOT EXISTS duplicate_findings (
       id INTEGER PRIMARY KEY,
       group_key TEXT NOT NULL UNIQUE,
@@ -537,7 +552,60 @@ function ensureSettingsExtras(db: DatabaseSync) {
       synced_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS holdings_account ON holdings(account_id);
+
+    CREATE TABLE IF NOT EXISTS projection_scenario (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      income_pct REAL NOT NULL DEFAULT 0,
+      income_delta_monthly REAL NOT NULL DEFAULT 0,
+      variable_expense_pct REAL NOT NULL DEFAULT 0,
+      investment_annual_return_pct REAL NOT NULL DEFAULT 0,
+      model TEXT NOT NULL DEFAULT 'hybrid'
+        CHECK (model IN ('hybrid', 'rolling', 'seasonal', 'budget')),
+      smooth_outliers INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS projection_one_offs (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      month TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('income', 'expense')),
+      amount REAL NOT NULL,
+      sort INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS projection_one_offs_month
+      ON projection_one_offs(month, sort);
+
+    CREATE TABLE IF NOT EXISTS projection_saved_scenarios (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      income_pct REAL NOT NULL DEFAULT 0,
+      income_delta_monthly REAL NOT NULL DEFAULT 0,
+      variable_expense_pct REAL NOT NULL DEFAULT 0,
+      investment_annual_return_pct REAL NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS projection_saved_one_offs (
+      id TEXT PRIMARY KEY,
+      scenario_id INTEGER NOT NULL REFERENCES projection_saved_scenarios(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      month TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('income', 'expense')),
+      amount REAL NOT NULL,
+      sort INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS projection_saved_one_offs_scenario
+      ON projection_saved_one_offs(scenario_id, sort);
   `);
+
+  const projCols = db.prepare("PRAGMA table_info(projection_scenario)").all() as {
+    name: string;
+  }[];
+  if (projCols.length && !projCols.some((c) => c.name === "active_saved_id")) {
+    db.exec("ALTER TABLE projection_scenario ADD COLUMN active_saved_id INTEGER");
+  }
 
   const ruleCols = db.prepare("PRAGMA table_info(rules)").all() as { name: string }[];
   if (ruleCols.length && !ruleCols.some((c) => c.name === "set_title")) {
@@ -633,6 +701,7 @@ function closeFinnDb() {
   globalForDb.__finnSettingsPath = undefined;
   globalForDb.__finnLedgerPath = undefined;
   globalForDb.__finnLedgerAttached = false;
+  globalForDb.__finnInitKey = undefined;
 }
 
 function attachLedger(db: DatabaseSync, ledgerPath: string) {
@@ -680,14 +749,22 @@ function runMonolithSplitIfNeeded() {
 }
 
 export function getDb() {
+  const fastBoot = readBootstrap();
+  const fastKey = `${fastBoot.settingsPath}\0${path.resolve(fastBoot.transactionsPath)}`;
+  if (globalForDb.__finnDb && globalForDb.__finnInitKey === fastKey) {
+    ensureSettingsSchema(globalForDb.__finnDb);
+    return globalForDb.__finnDb;
+  }
+
   const boot = runMonolithSplitIfNeeded();
   const settingsPath = boot.settingsPath;
   const ledgerPath = boot.transactionsPath;
+  const resolvedLedger = path.resolve(ledgerPath);
 
   if (
     globalForDb.__finnDb &&
     (globalForDb.__finnSettingsPath !== settingsPath ||
-      globalForDb.__finnLedgerPath !== path.resolve(ledgerPath))
+      globalForDb.__finnLedgerPath !== resolvedLedger)
   ) {
     closeFinnDb();
   }
@@ -704,6 +781,7 @@ export function getDb() {
   ensureSettingsSchema(globalForDb.__finnDb);
   backfillAccountsFromLedger(globalForDb.__finnDb);
   migrateLegacyCopilotNotes(globalForDb.__finnDb, true);
+  globalForDb.__finnInitKey = `${settingsPath}\0${resolvedLedger}`;
   return globalForDb.__finnDb;
 }
 
@@ -1099,6 +1177,65 @@ function distinctiveTokens(label: string): string[] {
     .split(/[\s/-]+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 4 && !stop.has(t) && !/^\d+$/.test(t));
+}
+
+/**
+ * After a Bridge reconnect, move a Finn row off a vanished Bridge id onto the new one.
+ * Matches the Bridge account name first, then last-4 within the same institution.
+ * Returns null unless exactly one active row holding a stale id matches.
+ */
+export function relinkSimplefinAccount(opts: {
+  newExternalId: string;
+  providerName: string;
+  bankName: string;
+  staleBridgeIds: Set<string>;
+}): Account | null {
+  const db = getDb();
+  const newExternalId = opts.newExternalId.trim();
+  if (!newExternalId) return null;
+  if (db.prepare("SELECT 1 AS n FROM accounts WHERE external_id = ?").get(newExternalId)) return null;
+
+  const stale = (
+    db
+      .prepare(
+        `SELECT * FROM accounts
+         WHERE COALESCE(archived, 0) = 0
+           AND external_id IS NOT NULL AND trim(external_id) != ''`,
+      )
+      .all() as Account[]
+  ).filter((a) => {
+    const id = bridgeAccountIdFromExternalId(a.external_id);
+    return id != null && opts.staleBridgeIds.has(id);
+  });
+  if (!stale.length) return null;
+
+  const provider = opts.providerName.trim();
+  let hits = provider ? stale.filter((a) => (a.provider_name || "").trim() === provider) : [];
+  if (hits.length !== 1) {
+    const last4 = extractLast4(provider);
+    hits = last4
+      ? stale.filter(
+          (a) =>
+            extractLast4(a.provider_name || "") === last4 &&
+            (a.bank_name || "").trim() === opts.bankName.trim(),
+        )
+      : [];
+  }
+  if (hits.length !== 1) return null;
+
+  const row = hits[0];
+  const oldExternalId = String(row.external_id);
+  const oldPrefix = `${oldExternalId}:`;
+  withTransaction(() => {
+    db.prepare("UPDATE accounts SET external_id = ? WHERE id = ?").run(newExternalId, row.id);
+    // Bridge may keep transaction ids across a reconnect; re-key them so they aren't imported twice.
+    db.prepare(
+      `UPDATE ledger.transactions
+       SET external_id = ? || substr(external_id, ?)
+       WHERE substr(external_id, 1, ?) = ?`,
+    ).run(newExternalId, oldExternalId.length + 1, oldPrefix.length, oldPrefix);
+  });
+  return db.prepare("SELECT * FROM accounts WHERE id = ?").get(row.id) as Account;
 }
 
 /** Absorb donor into keeper: keep keeper display name, take SimpleFIN link + balance. */

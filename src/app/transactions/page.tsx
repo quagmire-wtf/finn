@@ -25,7 +25,12 @@ import {
   normalizeSuggestSource,
   type CategorySuggestSource,
 } from "@/components/CategorySuggestHint";
-import { Field, ShimmerText } from "@/components/desk";
+import { Field } from "@/components/desk";
+import {
+  ShimmerBar,
+  ShimmerBlock,
+  TransactionListSkeleton,
+} from "@/components/Shimmer";
 import {
   PeriodShortcutsMenu,
   PeriodValuePicker,
@@ -48,7 +53,7 @@ import {
   SplitTransactionDialog,
   type SplitLegDraft,
 } from "@/components/SplitTransactionDialog";
-import { TransactionRow, type TxRowLayout } from "@/components/TransactionRow";
+import { TransactionRow } from "@/components/TransactionRow";
 import { DetailPanelShell } from "@/components/DetailPanelShell";
 import {
   isPendingTx,
@@ -102,6 +107,11 @@ import {
   money,
   todayIso,
 } from "@/lib/format";
+import {
+  fetchJsonCached,
+  getCached,
+  invalidateCache,
+} from "@/lib/client-cache";
 import { txRowEstimatePx } from "@/lib/table-density";
 import { useResizableDetailPanel } from "@/lib/use-resizable-detail-panel";
 import { cn } from "@/lib/utils";
@@ -266,14 +276,29 @@ function TransactionsBody() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const { dateFormat, tableDensity, txPageSize } = useTheme();
+  const { dateFormat, tableDensity, txPageSize, txRowLayout } = useTheme();
   const currentMonth = monthKey();
   const currentYear = String(new Date().getFullYear());
   const [rows, setRows] = useState<Tx[]>([]);
   const [total, setTotal] = useState(0);
-  const [cats, setCats] = useState<Cat[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [tags, setTags] = useState<Tag[]>([]);
+  const [cats, setCats] = useState<Cat[]>(
+    () => getCached<{ categories?: Cat[] }>("meta:categories")?.categories || [],
+  );
+  const [accounts, setAccounts] = useState<Account[]>(() => {
+    const cached = getCached<{ accounts?: Array<Account & { account_type?: string; archived?: number | boolean; color?: string | null }> }>(
+      "meta:accounts:all:light",
+    );
+    return (cached?.accounts || []).map((x) => ({
+      id: x.id,
+      name: x.name,
+      account_type: x.account_type || "other",
+      archived: !!x.archived,
+      color: x.color || null,
+    }));
+  });
+  const [tags, setTags] = useState<Tag[]>(
+    () => getCached<{ tags?: Tag[] }>("meta:tags:light")?.tags || [],
+  );
   const [categorySuggestions, setCategorySuggestions] = useState<
     Record<number, CategorySuggestionHint>
   >({});
@@ -312,10 +337,10 @@ function TransactionsBody() {
   });
   const [checked, setChecked] = useState<Record<number, boolean>>({});
   const [detail, setDetail] = useState<Partial<Tx> | null>(null);
-  const [txRowLayout, setTxRowLayout] = useState<TxRowLayout>("stacked");
   const { detailWidth, splitRef, resizeHandlers } =
     useResizableDetailPanel(DETAIL_WIDTH_KEY);
   const [listLoading, setListLoading] = useState(true);
+  const [listSkeleton, setListSkeleton] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [pendingOpen, setPendingOpen] = useState(false);
   const [splitExpanded, setSplitExpanded] = useState<Record<number, boolean>>({});
@@ -332,6 +357,7 @@ function TransactionsBody() {
   const [titleBusy, setTitleBusy] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fetchGen = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
   const skipUrlWrite = useRef(false);
 
   const activeShortcut = matchingPeriodShortcut(period);
@@ -445,53 +471,82 @@ function TransactionsBody() {
   }, [filters, debouncedQuery, sort, period, selectedId, pathname, router, searchParams]);
 
   const loadMeta = useCallback(async () => {
-    const [c, s, a, tg] = await Promise.all([
-      fetch("/api/categories").then((res) => res.json()),
-      fetch("/api/settings").then((res) => res.json()),
-      fetch("/api/accounts?include_archived=1").then((res) => res.json()),
-      fetch("/api/tags").then((res) => res.json()).catch(() => ({ tags: [] })),
+    const [c, a, tg] = await Promise.all([
+      fetchJsonCached<{ categories?: Cat[] }>("meta:categories", "/api/categories"),
+      fetchJsonCached<{
+        accounts?: Array<
+          Account & {
+            account_type?: string;
+            archived?: number | boolean;
+            color?: string | null;
+          }
+        >;
+      }>("meta:accounts:all:light", "/api/accounts?include_archived=1&light=1"),
+      fetchJsonCached<{ tags?: Tag[] }>("meta:tags:light", "/api/tags?light=1").catch(
+        () => ({ tags: [] }),
+      ),
     ]);
     setCats(c.categories || []);
     setAccounts(
-      (a.accounts || []).map(
-        (x: Account & {
-          account_type?: string;
-          archived?: number | boolean;
-          color?: string | null;
-        }) => ({
-          id: x.id,
-          name: x.name,
-          account_type: x.account_type || "other",
-          archived: !!x.archived,
-          color: x.color || null,
-        }),
-      ),
+      (a.accounts || []).map((x) => ({
+        id: x.id,
+        name: x.name,
+        account_type: x.account_type || "other",
+        archived: !!x.archived,
+        color: x.color || null,
+      })),
     );
-    setTags(tg.tags || s.tags || []);
-    if (s.prefs?.txRowLayout === "compact" || s.prefs?.txRowLayout === "stacked") {
-      setTxRowLayout(s.prefs.txRowLayout);
-    }
+    setTags(tg.tags || []);
   }, []);
 
   const fetchPage = useCallback(
-    async (offset: number, append: boolean) => {
+    async (offset: number, append: boolean, opts?: { force?: boolean }) => {
       const gen = ++fetchGen.current;
-      if (append) setLoadingMore(true);
-      else setListLoading(true);
+      const sp = filtersToQueryParams(filters.filter((f) => f.kind !== "date"), {
+        q: debouncedQuery,
+        sort,
+        limit: txPageSize,
+        offset,
+      });
+      const bounds = periodBounds(period);
+      sp.set("date_from", bounds.from);
+      sp.set("date_to", bounds.to);
+      const queryStr = sp.toString();
+      const cacheKey = `tx:list:${queryStr}`;
+
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        listAbortRef.current?.abort();
+        const cached = !opts?.force
+          ? getCached<{ transactions?: Tx[]; total?: number }>(cacheKey)
+          : undefined;
+        if (cached) {
+          setTotal(Number(cached.total) || 0);
+          setRows((cached.transactions || []) as Tx[]);
+          setListSkeleton(false);
+        } else if (!opts?.force) {
+          setListSkeleton(true);
+        }
+        setListLoading(true);
+      }
+
+      const controller = append ? null : new AbortController();
+      if (controller) listAbortRef.current = controller;
+
       try {
-        const sp = filtersToQueryParams(filters.filter((f) => f.kind !== "date"), {
-          q: debouncedQuery,
-          sort,
-          limit: txPageSize,
-          offset,
-        });
-        const bounds = periodBounds(period);
-        sp.set("date_from", bounds.from);
-        sp.set("date_to", bounds.to);
-        const res = await fetch(`/api/transactions?${sp.toString()}`);
-        const data = await res.json();
+        const data = append
+          ? await fetch(`/api/transactions?${queryStr}`).then(async (res) => {
+              const d = await res.json();
+              if (!res.ok) throw new Error(d.error || "Could not load transactions.");
+              return d as { transactions?: Tx[]; total?: number };
+            })
+          : await fetchJsonCached<{ transactions?: Tx[]; total?: number }>(
+              cacheKey,
+              `/api/transactions?${queryStr}`,
+              { force: true, signal: controller?.signal },
+            );
         if (gen !== fetchGen.current) return;
-        if (!res.ok) throw new Error(data.error || "Could not load transactions.");
         const next = (data.transactions || []) as Tx[];
         setTotal(Number(data.total) || 0);
         setRows((prev) => {
@@ -499,10 +554,15 @@ function TransactionsBody() {
           const seen = new Set(prev.map((t) => t.id));
           return [...prev, ...next.filter((t) => !seen.has(t.id))];
         });
+        if (!append) setListSkeleton(false);
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") return;
+        throw e;
       } finally {
         if (gen === fetchGen.current) {
           setListLoading(false);
           setLoadingMore(false);
+          if (!append) setListSkeleton(false);
         }
       }
     },
@@ -510,7 +570,11 @@ function TransactionsBody() {
   );
 
   const reloadList = useCallback(async () => {
-    await fetchPage(0, false);
+    invalidateCache("tx:");
+    invalidateCache("budgets:");
+    invalidateCache("cat-detail:");
+    invalidateCache("tags:period:");
+    await fetchPage(0, false, { force: true });
   }, [fetchPage]);
 
   useEffect(() => {
@@ -520,11 +584,15 @@ function TransactionsBody() {
   useEffect(() => {
     setChecked({});
     fetchPage(0, false).catch((e) => setErr(String(e.message || e)));
+    return () => {
+      listAbortRef.current?.abort();
+    };
   }, [fetchPage]);
 
   const hasMore = rows.length < total;
 
   const rememberAccount = (account: Account) => {
+    invalidateCache("meta:accounts");
     setAccounts((list) =>
       list.some((a) => a.id === account.id)
         ? list
@@ -541,6 +609,8 @@ function TransactionsBody() {
   };
 
   const rememberCategory = (cat: Cat) => {
+    invalidateCache("meta:categories");
+    invalidateCache("stage1:categories");
     setCats((list) =>
       list.some((c) => c.id === cat.id)
         ? list
@@ -1084,6 +1154,22 @@ function TransactionsBody() {
 
   const setCategory = async (tx: Tx, cat: Cat | null) => {
     setErr("");
+    const hasCatFilter = filters.some((f) => f.kind === "category");
+    // Optimistically update the row when no category filter would remove it.
+    if (!hasCatFilter) {
+      const patchRow = (row: Tx): Tx =>
+        row.id === tx.id
+          ? {
+              ...row,
+              category_id: cat?.id ?? null,
+              category_name: cat?.name ?? null,
+              category_icon: cat?.icon ?? null,
+            }
+          : row.children?.length
+            ? { ...row, children: row.children.map(patchRow) }
+            : row;
+      setRows((prev) => prev.map(patchRow));
+    }
     const res = await fetch("/api/transactions", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -1095,6 +1181,7 @@ function TransactionsBody() {
     const data = await res.json();
     if (!res.ok) {
       setErr(data.error || "Could not update category.");
+      await reloadList();
       return;
     }
     setCategorySuggestions((prev) => {
@@ -1104,7 +1191,14 @@ function TransactionsBody() {
       return next;
     });
     suggestAttemptedRef.current.delete(tx.id);
-    await reloadList();
+    if (hasCatFilter) {
+      await reloadList();
+    } else {
+      invalidateCache("tx:");
+      invalidateCache("budgets:");
+      invalidateCache("cat-detail:");
+      invalidateCache("tags:period:");
+    }
   };
 
   const acceptCategorySuggestion = (tx: Tx, hint: CategorySuggestionHint) => {
@@ -1183,6 +1277,16 @@ function TransactionsBody() {
   };
 
   const setTagsForTx = async (tx: Tx, next: Tag[]) => {
+    const hasTagFilter = filters.some((f) => f.kind === "tag");
+    if (!hasTagFilter) {
+      const patchRow = (row: Tx): Tx =>
+        row.id === tx.id
+          ? { ...row, tags: next }
+          : row.children?.length
+            ? { ...row, children: row.children.map(patchRow) }
+            : row;
+      setRows((prev) => prev.map(patchRow));
+    }
     const res = await fetch("/api/transactions", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -1191,9 +1295,15 @@ function TransactionsBody() {
     const data = await res.json();
     if (!res.ok) {
       setErr(data.error || "Could not update tags.");
+      await reloadList();
       return;
     }
-    await reloadList();
+    if (hasTagFilter) {
+      await reloadList();
+    } else {
+      invalidateCache("tx:");
+      invalidateCache("tags:period:");
+    }
   };
 
   /** Tags present on every selected transaction (intersection). */
@@ -1440,8 +1550,8 @@ function TransactionsBody() {
                 aria-label={allLoadedChecked ? "Deselect all" : "Select all loaded"}
                 title={allLoadedChecked ? "Deselect all" : "Select all loaded"}
               />
-              {listLoading && rows.length === 0 ? (
-                <ShimmerText>Loading transactions…</ShimmerText>
+              {listSkeleton && listLoading ? (
+                <ShimmerBlock className="h-3.5 w-32 rounded" />
               ) : (
                 <span>
                   {filters.length > 0 || debouncedQuery.trim()
@@ -1489,13 +1599,14 @@ function TransactionsBody() {
               )}
             </div>
           </div>
+          <ShimmerBar active={listLoading || loadingMore} />
           <div className="relative flex min-h-0 flex-1 flex-col">
             <div className="relative min-h-0 flex-1">
               <div
                 ref={scrollRef}
                 className="finn-scroll-breath absolute inset-0 overflow-y-auto [scrollbar-gutter:stable]"
               >
-              {pendingRows.length > 0 ? (
+              {!(listSkeleton && listLoading) && pendingRows.length > 0 ? (
                 <div className="border-b border-border px-3 py-3">
                   <div
                     className={cn(
@@ -1620,10 +1731,8 @@ function TransactionsBody() {
                 </div>
               ) : null}
 
-              {rows.length === 0 && listLoading ? (
-                <div className="flex flex-col items-center gap-2 px-6 py-16">
-                  <ShimmerText className="text-sm">Loading transactions…</ShimmerText>
-                </div>
+              {listSkeleton && listLoading ? (
+                <TransactionListSkeleton layout={txRowLayout} groups={3} rowsPerGroup={4} />
               ) : rows.length === 0 && !listLoading ? (
                 <p className="px-6 py-16 text-center text-sm text-muted-foreground">
                   {total === 0 && !filters.length && !debouncedQuery.trim()
@@ -1985,9 +2094,10 @@ export default function TransactionsPage() {
   return (
     <Suspense
       fallback={
-        <ShimmerText as="p" className="p-6 text-sm">
-          Loading transactions…
-        </ShimmerText>
+        <div className="mx-auto max-w-5xl p-4">
+          <ShimmerBlock className="mb-3 h-8 w-48 rounded-lg" />
+          <TransactionListSkeleton groups={3} rowsPerGroup={4} />
+        </div>
       }
     >
       <TransactionsBody />

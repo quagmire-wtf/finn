@@ -183,6 +183,7 @@ Settings → MCP: enable/disable (default **on**), copy URL, manage **named bear
 | `finn_sql`             | Preferred custom analysis: read-only `SELECT`; default limit 500 / max 2000; response capped (~200 rows) |
 | `finn_list_accounts`   | Resolve nicknames / balances; optional archived                                                          |
 | `finn_list_categories` | Taxonomy + excluded flags                                                                                |
+| `finn_projections`     | 12-month forecast from the current month, what-if, one-offs, category outlook, ending balances            |
 
 There is **no separate Reports page**. Custom analysis goes through **Ask Finn** (in-process tools) or an external MCP client; both use `finn_sql` / `finn_ledger_snapshot`. Full transaction CSV export remains under Settings → Data.
 

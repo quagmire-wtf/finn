@@ -156,6 +156,7 @@ type Prefs = {
   askChatProvider: AskChatProvider;
   dateFormat: DateFormat;
   txPageSize: TxPageSize;
+  backTrackEnabled: boolean;
 };
 
 const DATE_ORDER_OPTIONS: { value: DateOrder; label: string; title: string }[] = [
@@ -386,6 +387,13 @@ const SETTINGS_INDEX: SettingEntry[] = [
       "200",
       "500",
     ],
+  },
+  {
+    id: "back-track",
+    section: "appearance",
+    label: "Back Track",
+    hint: "Breadcrumb bar with Go back after opening Transactions from another page",
+    keywords: ["back", "track", "backtrack", "breadcrumb", "return", "navigation", "go back"],
   },
   {
     id: "budgeting-enabled",
@@ -705,7 +713,9 @@ export function SettingsScreen() {
     setExcludedCategoryColor,
     setDateFormat,
     setTxPageSize,
+    setTxRowLayout,
     setAskChatProvider,
+    setBackTrackEnabled,
     dateFormat,
   } = useTheme();
   const { available: quorumAvailable, url: quorumUrl } = useQuorumPresence();
@@ -762,6 +772,7 @@ export function SettingsScreen() {
     askChatProvider: "builtin",
     dateFormat: DEFAULT_DATE_FORMAT,
     txPageSize: DEFAULT_TX_PAGE_SIZE,
+    backTrackEnabled: true,
   });
   const [busy, setBusy] = useState(false);
   const [resetConfirm, setResetConfirm] = useState("");
@@ -875,14 +886,15 @@ export function SettingsScreen() {
             hasKey: !!data.ai.hasKey,
           },
         });
-        const list = Array.isArray(data.ai.models) ? data.ai.models : [];
-        setAiModels(
-          list.map((m) => ({
-            id: String(m.id || ""),
-            label: String(m.label || m.id || ""),
-            loaded: !!m.loaded,
-          }))
-        );
+        if (Array.isArray(data.ai.models)) {
+          setAiModels(
+            data.ai.models.map((m) => ({
+              id: String(m.id || ""),
+              label: String(m.label || m.id || ""),
+              loaded: !!m.loaded,
+            }))
+          );
+        }
 
         if (data.ai.categorySuggestSystemPrompt !== undefined) {
           setCategorySuggestDraftBody(
@@ -917,6 +929,7 @@ export function SettingsScreen() {
           askChatProvider: parseAskChatProvider(data.prefs.askChatProvider),
           dateFormat: nextDateFormat,
           txPageSize: nextTxPageSize,
+          backTrackEnabled: data.prefs.backTrackEnabled !== false,
         });
         if (data.prefs.theme) setTheme(data.prefs.theme);
         setFontSize(nextSize);
@@ -924,6 +937,7 @@ export function SettingsScreen() {
         setExcludedCategoryColor(nextExcluded);
         setDateFormat(nextDateFormat);
         setTxPageSize(nextTxPageSize);
+        setTxRowLayout(data.prefs.txRowLayout === "compact" ? "compact" : "stacked");
         setAskChatProvider(parseAskChatProvider(data.prefs.askChatProvider));
         publishChatPrefs({
           chatBubbleWidth: data.prefs.chatBubbleWidth,
@@ -944,6 +958,7 @@ export function SettingsScreen() {
       setExcludedCategoryColor,
       setDateFormat,
       setTxPageSize,
+      setTxRowLayout,
       setAskChatProvider,
     ]
   );
@@ -983,7 +998,7 @@ export function SettingsScreen() {
   }, [applyVaultStatus]);
 
   const load = useCallback(async () => {
-    const data = await fetch("/api/settings").then((r) => r.json());
+    const data = await fetch("/api/settings?include_models=1").then((r) => r.json());
     applyPayload(data);
     await loadVault().catch(() => {});
   }, [applyPayload, loadVault]);
@@ -1440,7 +1455,9 @@ export function SettingsScreen() {
     setExcludedCategoryColor(normalized.excludedCategoryColor);
     setDateFormat(normalized.dateFormat);
     setTxPageSize(normalized.txPageSize);
+    setTxRowLayout(normalized.txRowLayout);
     setAskChatProvider(normalized.askChatProvider);
+    setBackTrackEnabled(normalized.backTrackEnabled);
     publishChatPrefs({
       chatBubbleWidth: normalized.chatBubbleWidth,
       chatProgressStyle: normalized.chatProgressStyle,
@@ -2165,20 +2182,31 @@ export function SettingsScreen() {
 
                 <SettingsBlock
                   id="date-format"
-                  focused={isFocused("date-format") || isFocused("tx-row-layout") || isFocused("tx-page-size")}
+                  focused={
+                    isFocused("date-format") ||
+                    isFocused("tx-row-layout") ||
+                    isFocused("tx-page-size") ||
+                    isFocused("back-track")
+                  }
                   className="rounded-xl border border-border"
                 >
                   <details
                     className="group open:pb-0"
                     open={
-                      isFocused("date-format") || isFocused("tx-row-layout") || isFocused("tx-page-size") || undefined
+                      isFocused("date-format") ||
+                      isFocused("tx-row-layout") ||
+                      isFocused("tx-page-size") ||
+                      isFocused("back-track") ||
+                      undefined
                     }
                   >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <h4 className="text-sm font-semibold">Format &amp; lists</h4>
-                          <p className="mt-1 text-sm text-muted-foreground">Dates, transaction rows, and page size</p>
+                          <p className="mt-1 text-sm text-muted-foreground">
+                            Dates, transaction rows, page size, and Back Track
+                          </p>
                         </div>
                         <ChevronRight className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
                       </div>
@@ -2352,6 +2380,20 @@ export function SettingsScreen() {
                         </Field>
                         <p className="mt-2 text-xs text-muted-foreground">
                           Applies to Transactions and category detail lists (including Load more).
+                        </p>
+                      </div>
+                      <div data-settings-id="back-track" id="settings-back-track">
+                        <div className="flex items-center justify-between gap-3">
+                          <p className="font-medium">Back Track</p>
+                          <Switch
+                            checked={prefs.backTrackEnabled}
+                            onCheckedChange={(v) => savePrefs({ ...prefs, backTrackEnabled: v })}
+                          />
+                        </div>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          After opening Transactions from another page (a Sankey node, a category or
+                          recurring detail, an account), show a breadcrumb bar with Go back to return
+                          to exactly where you were.
                         </p>
                       </div>
                     </div>

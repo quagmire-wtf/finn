@@ -2,7 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { ArrowDown, ArrowUp, Plus, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Pencil, Plus, Search, X } from "lucide-react";
 import {
   BudgetRing,
   EmptySpendTrack,
@@ -15,6 +15,14 @@ import { type CategoryOption } from "@/components/CategoryPicker";
 import { Field, ShimmerText } from "@/components/desk";
 import { EmojiPickerField } from "@/components/EmojiPickerField";
 import { FinnColorPicker } from "@/components/FinnColorPicker";
+import {
+  CategoryDetailHeaderSkeleton,
+  CategoryDetailHistorySkeleton,
+  CategoryDetailTransactionsSkeleton,
+  CategoryListRowsSkeleton,
+  ShimmerBar,
+  ShimmerBlock,
+} from "@/components/Shimmer";
 import {
   PeriodShortcutsMenu,
   PeriodValuePicker,
@@ -38,7 +46,7 @@ import {
 import { useTheme } from "@/components/ThemeProvider";
 import { type TagOption } from "@/components/TagPicker";
 import { txListShareParams } from "@/components/TransactionFilters";
-import { TransactionRow, type TxRowLayout } from "@/components/TransactionRow";
+import { TransactionRow } from "@/components/TransactionRow";
 import { TransactionSideListToolbar } from "@/components/TransactionSideListToolbar";
 import { DetailPanelShell } from "@/components/DetailPanelShell";
 import {
@@ -62,9 +70,16 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { readStorage, writeStorage } from "@/lib/brand";
 import { CATEGORY_NOTES_MAX } from "@/lib/category-notes";
+import {
+  fetchJsonCached,
+  getCached,
+  invalidateCache,
+  prefetchJsonCached,
+} from "@/lib/client-cache";
 import { formatTxWhen } from "@/lib/date-format";
 import { money, monthKey } from "@/lib/format";
 import {
+  budgetScale,
   defaultPeriod,
   hasPeriodParams,
   matchingPeriodShortcut,
@@ -113,13 +128,14 @@ function initialSelectedCategoryId(search: string): number | null {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-type Cat = CategoryOption & { sort?: number };
+type Cat = CategoryOption & { sort?: number; monthly_budget?: number };
 
 type BudgetRow = {
   category_id: number;
   name: string;
   icon: string;
   kind: string;
+  monthly_budget?: number;
   threshold: number;
   spent: number;
   remaining: number;
@@ -134,6 +150,19 @@ type KindTotalRow = {
   kind: string;
   amount: number;
   color?: string;
+};
+
+type BudgetsApiResponse = {
+  budgets: BudgetRow[];
+  income: KindTotalRow[];
+  transfers: KindTotalRow[];
+};
+
+type PeriodAggregates = {
+  periodKey: string;
+  spentByCat: Record<number, number>;
+  incomeByCat: Record<number, number>;
+  transferByCat: Record<number, number>;
 };
 
 type Tag = TagOption & { spent?: number };
@@ -162,17 +191,23 @@ type DetailTx = {
   duplicate_confirmed?: boolean;
 };
 
-type Detail = {
-  category: Cat;
+type DetailPeriod = {
+  categoryId: number;
+  periodKey: string;
+  category?: Cat;
   month: string;
   label?: string;
   budget: number;
   monthly_budget?: number;
   spent: number;
-  months: { key: string; label: string; spent: number }[];
-  years: { year: string; spent: number; avg: number }[];
   transaction_count?: number;
   transactions: DetailTx[];
+};
+
+type DetailHistory = {
+  categoryId: number;
+  months: { key: string; label: string; spent: number }[];
+  years: { year: string; spent: number; avg: number }[];
 };
 
 const KIND_OPTIONS = [
@@ -303,29 +338,83 @@ function isOverspentBudget(row: Pick<BudgetRow, "spent" | "threshold">) {
   return row.threshold > 0 && row.spent > row.threshold;
 }
 
+function aggregatesFromBudgetsResponse(
+  periodKey: string,
+  data: Partial<BudgetsApiResponse>,
+): PeriodAggregates {
+  const spentByCat: Record<number, number> = {};
+  const incomeByCat: Record<number, number> = {};
+  const transferByCat: Record<number, number> = {};
+  for (const r of data.budgets || []) {
+    spentByCat[r.category_id] = Number(r.spent || 0);
+  }
+  for (const r of data.income || []) {
+    incomeByCat[r.category_id] = Number(r.amount || 0);
+  }
+  for (const r of data.transfers || []) {
+    transferByCat[r.category_id] = Number(r.amount || 0);
+  }
+  return { periodKey, spentByCat, incomeByCat, transferByCat };
+}
+
 function CategoriesBody() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const { dateFormat, txPageSize } = useTheme();
-  const [cats, setCats] = useState<Cat[]>([]);
-  const [allTags, setAllTags] = useState<Tag[]>([]);
+  const { dateFormat, txPageSize, txRowLayout } = useTheme();
+  const [period, setPeriod] = useState<Period>(() =>
+    initialCategoriesPeriod(searchParams.toString()),
+  );
+  const periodKey = useMemo(() => periodQuery(period), [period]);
+
+  // Stage 1: instant settings.db metadata (seeded from SWR cache when returning).
+  const [cats, setCats] = useState<Cat[]>(
+    () => getCached<{ categories: Cat[] }>("categories:with_budgets")?.categories || [],
+  );
+  const [catsLoading, setCatsLoading] = useState(
+    () => !getCached("categories:with_budgets"),
+  );
+  const [baseTags, setBaseTags] = useState<Tag[]>(
+    () => getCached<{ tags: Tag[] }>("tags:light")?.tags || [],
+  );
+  const [accounts, setAccounts] = useState<AccountOption[]>(
+    () => getCached<{ accounts: AccountOption[] }>("accounts:light:archived")?.accounts || [],
+  );
+
+  // Stage 2: period-specific ledger aggregates (shimmer while calculating).
+  const [periodAggs, setPeriodAggs] = useState<PeriodAggregates | null>(() => {
+    const cached = getCached<BudgetsApiResponse>(`budgets:${periodQuery(period)}`);
+    return cached ? aggregatesFromBudgetsResponse(periodQuery(period), cached) : null;
+  });
+  const [aggregatesLoading, setAggregatesLoading] = useState(
+    () => !getCached(`budgets:${periodQuery(period)}`),
+  );
+  const [tagSpendState, setTagSpendState] = useState<{
+    periodKey: string;
+    tags: Tag[];
+  } | null>(() => {
+    const cached = getCached<{ tags: Tag[] }>(`tags:period:${periodQuery(period)}`);
+    return cached ? { periodKey: periodQuery(period), tags: cached.tags || [] } : null;
+  });
+  const [tagSpendLoading, setTagSpendLoading] = useState(
+    () => !getCached(`tags:period:${periodQuery(period)}`),
+  );
+
   const [newTag, setNewTag] = useState("");
   const [newTagColor, setNewTagColor] = useState(DEFAULT_TAG_COLOR);
   const [editingTagId, setEditingTagId] = useState<number | null>(null);
   const [editTagName, setEditTagName] = useState("");
   const [editTagColor, setEditTagColor] = useState(DEFAULT_TAG_COLOR);
   const [tagBusy, setTagBusy] = useState(false);
-  const [budgetRows, setBudgetRows] = useState<BudgetRow[]>([]);
-  const [incomeRows, setIncomeRows] = useState<KindTotalRow[]>([]);
-  const [transferRows, setTransferRows] = useState<KindTotalRow[]>([]);
+
   const [selectedId, setSelectedId] = useState<number | null>(() =>
     initialSelectedCategoryId(searchParams.toString()),
   );
-  const [detail, setDetail] = useState<Detail | null>(null);
+  const [detailPeriod, setDetailPeriod] = useState<DetailPeriod | null>(null);
+  const [detailPeriodLoading, setDetailPeriodLoading] = useState(false);
+  const [detailHistory, setDetailHistory] = useState<DetailHistory | null>(null);
+  const [detailHistoryLoading, setDetailHistoryLoading] = useState(false);
   const [err, setErr] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [detailLoading, setDetailLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({
     name: "",
@@ -338,6 +427,7 @@ function CategoriesBody() {
   });
   const [formErr, setFormErr] = useState("");
   const [editOpen, setEditOpen] = useState(false);
+  const [editingCatId, setEditingCatId] = useState<number | null>(null);
   const [editForm, setEditForm] = useState({
     name: "",
     icon: "📦",
@@ -358,16 +448,12 @@ function CategoriesBody() {
   });
   const { detailWidth, splitRef, resizeHandlers } =
     useResizableDetailPanel(DETAIL_WIDTH_KEY);
-  const [period, setPeriod] = useState<Period>(() =>
-    initialCategoriesPeriod(searchParams.toString()),
-  );
   const [catSort, setCatSort] = useState(DEFAULT_CAT_SORT);
   const [selectedTxId, setSelectedTxId] = useState<number | null>(null);
   const [txSelected, setTxSelected] = useState<PanelTx | null>(null);
   const [txDetail, setTxDetail] = useState<Partial<PanelTx> | null>(null);
   const [txParent, setTxParent] = useState<PanelTx | null>(null);
   const [txLoading, setTxLoading] = useState(false);
-  const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [recurringOpen, setRecurringOpen] = useState(false);
   const [recurringSeed, setRecurringSeed] = useState<RecurringFormValues>(emptyRecurringForm);
   const [splitOpen, setSplitOpen] = useState(false);
@@ -377,13 +463,103 @@ function CategoriesBody() {
   const [splitErr, setSplitErr] = useState("");
   const [txQuery, setTxQuery] = useState("");
   const [txLoadingMore, setTxLoadingMore] = useState(false);
-  const [txRowLayout, setTxRowLayout] = useState<TxRowLayout>("stacked");
   const chartAnchorRef = useRef<string | null>(null);
   const skipUrlWrite = useRef(false);
   const skipCatSortWrite = useRef(true);
+  const hoverPrefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentMonth = monthKey();
   const currentYear = String(new Date().getFullYear());
   const periodText = periodLabel(period, dateFormat);
+  const scale = useMemo(() => budgetScale(period), [period]);
+
+  // True when Stage 2 period aggregates match the active period.
+  const aggregatesReady = periodAggs?.periodKey === periodKey;
+  const tagSpendReady = tagSpendState?.periodKey === periodKey;
+
+  const allTags = useMemo<Tag[]>(() => {
+    if (tagSpendReady && tagSpendState) return tagSpendState.tags;
+    return baseTags;
+  }, [tagSpendReady, tagSpendState, baseTags]);
+
+  // Derive rows immediately from Stage 1 metadata + client-side scaled budgets,
+  // overlaying Stage 2 spent totals as soon as they resolve.
+  const budgetRows = useMemo<BudgetRow[]>(() => {
+    const spentMap = aggregatesReady ? periodAggs!.spentByCat : null;
+    return cats
+      .filter((c) => c.kind === "expense")
+      .map((c) => {
+        const excluded = !!c.excluded;
+        const monthly = excluded ? 0 : Number(c.monthly_budget || 0);
+        const threshold = Math.round(monthly * scale * 100) / 100;
+        const spent = spentMap ? Math.round(Number(spentMap[c.id] || 0) * 100) / 100 : 0;
+        return {
+          category_id: c.id,
+          name: c.name,
+          icon: c.icon || "📦",
+          kind: c.kind,
+          monthly_budget: monthly,
+          threshold,
+          spent,
+          remaining: Math.round((threshold - spent) * 100) / 100,
+          excluded,
+          color: c.color,
+        };
+      });
+  }, [cats, scale, aggregatesReady, periodAggs]);
+
+  const incomeRows = useMemo<KindTotalRow[]>(() => {
+    const map = aggregatesReady ? periodAggs!.incomeByCat : null;
+    return cats
+      .filter((c) => c.kind === "income")
+      .map((c) => ({
+        category_id: c.id,
+        name: c.name,
+        icon: c.icon || "💵",
+        kind: c.kind,
+        color: c.color,
+        amount: map ? Math.round(Number(map[c.id] || 0) * 100) / 100 : 0,
+      }));
+  }, [cats, aggregatesReady, periodAggs]);
+
+  const transferRows = useMemo<KindTotalRow[]>(() => {
+    const map = aggregatesReady ? periodAggs!.transferByCat : null;
+    return cats
+      .filter((c) => c.kind === "transfer")
+      .map((c) => ({
+        category_id: c.id,
+        name: c.name,
+        icon: c.icon || "↔️",
+        kind: c.kind,
+        color: c.color,
+        amount: map ? Math.round(Number(map[c.id] || 0) * 100) / 100 : 0,
+      }));
+  }, [cats, aggregatesReady, periodAggs]);
+
+  const selectedCat = useMemo<Cat | null>(() => {
+    if (selectedId == null) return null;
+    return (
+      cats.find((c) => c.id === selectedId) ||
+      (detailPeriod?.categoryId === selectedId ? detailPeriod.category || null : null)
+    );
+  }, [cats, selectedId, detailPeriod]);
+
+  const activeDetailPeriod = useMemo(
+    () =>
+      detailPeriod &&
+      detailPeriod.categoryId === selectedId &&
+      detailPeriod.periodKey === periodKey
+        ? detailPeriod
+        : null,
+    [detailPeriod, selectedId, periodKey],
+  );
+
+  const activeDetailHistory = useMemo(
+    () =>
+      detailHistory && detailHistory.categoryId === selectedId
+        ? detailHistory
+        : null,
+    [detailHistory, selectedId],
+  );
 
   const toggleCatSort = (key: CatSortKey) => {
     setCatSort((prev) => {
@@ -395,21 +571,22 @@ function CategoriesBody() {
   };
 
   const selectedChartKeys = useMemo(() => {
+    const months = activeDetailHistory?.months || [];
     if (period.mode === "month") return [period.month];
     if (period.mode === "year") {
-      return (detail?.months || [])
+      return months
         .filter((m) => m.key.startsWith(`${period.year}-`))
         .map((m) => m.key);
     }
     if (period.mode === "range") {
       const fromM = period.from.slice(0, 7);
       const toM = period.to.slice(0, 7);
-      return (detail?.months || [])
+      return months
         .filter((m) => m.key >= fromM && m.key <= toM)
         .map((m) => m.key);
     }
     return [];
-  }, [period, detail?.months]);
+  }, [period, activeDetailHistory?.months]);
 
   useEffect(() => {
     setCatSort(readStoredCatSort());
@@ -517,31 +694,119 @@ function CategoriesBody() {
     });
   };
 
-  const load = useCallback(async () => {
-    try {
-      const q = periodQuery(period);
-      const [c, b, tg, a, s] = await Promise.all([
-        fetch("/api/categories").then((r) => r.json()),
-        fetch(`/api/budgets?${q}`).then((r) => r.json()),
-        fetch(`/api/tags?${q}`).then((r) => r.json()).catch(() => ({ tags: [] })),
-        fetch("/api/accounts?include_archived=1")
-          .then((r) => r.json())
-          .catch(() => ({ accounts: [] })),
-        fetch("/api/settings").then((r) => r.json()).catch(() => ({})),
-      ]);
-      setCats(c.categories || []);
-      setBudgetRows(b.budgets || []);
-      setIncomeRows(b.income || []);
-      setTransferRows(b.transfers || []);
-      setAllTags(tg.tags || []);
-      setAccounts(a.accounts || []);
-      if (s.prefs?.txRowLayout === "compact" || s.prefs?.txRowLayout === "stacked") {
-        setTxRowLayout(s.prefs.txRowLayout);
+  // Stage 1: pure settings.db metadata (categories + monthly budgets, accounts, tag names).
+  // Renders category rows and enables Edit / Color / Add / Delete immediately.
+  const loadStage1 = useCallback(async (opts?: { force?: boolean }) => {
+    const force = !!opts?.force;
+    const catTask = fetchJsonCached<{ categories: Cat[] }>(
+      "categories:with_budgets",
+      "/api/categories?include_budgets=1",
+      { force, ttlMs: 15_000 },
+    )
+      .then((c) => {
+        setCats(c.categories || []);
+      })
+      .finally(() => {
+        setCatsLoading(false);
+      });
+
+    const accTask = fetchJsonCached<{ accounts: AccountOption[] }>(
+      "accounts:light:archived",
+      "/api/accounts?include_archived=1&light=1",
+      { force, ttlMs: 30_000 },
+    )
+      .then((a) => {
+        setAccounts(a.accounts || []);
+      })
+      .catch(() => {});
+
+    const tagTask = fetchJsonCached<{ tags: Tag[] }>(
+      "tags:light",
+      "/api/tags?light=1",
+      { force, ttlMs: 30_000 },
+    )
+      .then((tg) => {
+        setBaseTags(tg.tags || []);
+      })
+      .catch(() => {});
+
+    await Promise.all([catTask, accTask, tagTask]);
+  }, []);
+
+  // Stage 2: period aggregate calculations (category spend/income/transfers + tag spend).
+  const loadStage2 = useCallback(
+    async (opts?: { force?: boolean; signal?: AbortSignal }) => {
+      const q = periodKey;
+      const force = !!opts?.force;
+      const signal = opts?.signal;
+
+      const cachedBudgets = !force
+        ? getCached<BudgetsApiResponse>(`budgets:${q}`)
+        : undefined;
+      if (cachedBudgets) {
+        setPeriodAggs(aggregatesFromBudgetsResponse(q, cachedBudgets));
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [period]);
+      setAggregatesLoading(true);
+
+      const cachedTags = !force
+        ? getCached<{ tags: Tag[] }>(`tags:period:${q}`)
+        : undefined;
+      if (cachedTags) {
+        setTagSpendState({ periodKey: q, tags: cachedTags.tags || [] });
+      }
+      setTagSpendLoading(true);
+
+      const budgetTask = fetchJsonCached<BudgetsApiResponse>(
+        `budgets:${q}`,
+        `/api/budgets?${q}`,
+        { force, signal },
+      )
+        .then((b) => {
+          if (signal?.aborted) return;
+          setPeriodAggs(aggregatesFromBudgetsResponse(q, b));
+        })
+        .catch((e) => {
+          if ((e as Error)?.name === "AbortError") return;
+          setErr(String((e as Error).message || e));
+        })
+        .finally(() => {
+          if (!signal?.aborted) setAggregatesLoading(false);
+        });
+
+      const tagSpendTask = fetchJsonCached<{ tags: Tag[] }>(
+        `tags:period:${q}`,
+        `/api/tags?${q}`,
+        { force, signal },
+      )
+        .then((tg) => {
+          if (signal?.aborted) return;
+          const list = tg.tags || [];
+          setTagSpendState({ periodKey: q, tags: list });
+          setBaseTags((prev) => (prev.length ? prev : list));
+        })
+        .catch((e) => {
+          if ((e as Error)?.name === "AbortError") return;
+        })
+        .finally(() => {
+          if (!signal?.aborted) setTagSpendLoading(false);
+        });
+
+      await Promise.all([budgetTask, tagSpendTask]);
+    },
+    [periodKey],
+  );
+
+  // Convenience refresh for post-mutation invalidation (invalidates caches and refreshes both stages).
+  const refreshAll = useCallback(async () => {
+    invalidateCache("categories:");
+    invalidateCache("budgets:");
+    invalidateCache("tags:");
+    invalidateCache("cat-detail:");
+    await Promise.all([
+      loadStage1({ force: true }),
+      loadStage2({ force: true }),
+    ]);
+  }, [loadStage1, loadStage2]);
 
   const closeTxDetail = useCallback(() => {
     setSelectedTxId(null);
@@ -582,39 +847,125 @@ function CategoriesBody() {
     }
   }, [closeTxDetail]);
 
-  const loadDetail = useCallback(
-    async (id: number) => {
-      setDetailLoading(true);
+  const loadDetailPeriod = useCallback(
+    async (id: number, opts?: { force?: boolean; signal?: AbortSignal }) => {
+      const q = periodKey;
+      const force = !!opts?.force;
+      const signal = opts?.signal;
+      const cacheKey = `cat-detail:period:${id}:${q}:${txPageSize}`;
+      const cached = !force ? getCached<DetailPeriod>(cacheKey) : undefined;
+      if (cached) {
+        setDetailPeriod(cached);
+      }
+      setDetailPeriodLoading(true);
       setTxLoadingMore(false);
       try {
-        const res = await fetch(
-          `/api/categories/${id}?${periodQuery(period)}&limit=${txPageSize}&offset=0`,
+        const data = await fetchJsonCached<Omit<DetailPeriod, "categoryId" | "periodKey">>(
+          cacheKey,
+          `/api/categories/${id}?${q}&parts=period&limit=${txPageSize}&offset=0`,
+          { force, signal },
         );
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Could not load category.");
-        setDetail(data);
+        if (signal?.aborted) return;
+        setDetailPeriod({
+          ...data,
+          categoryId: id,
+          periodKey: q,
+        });
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") return;
+        setErr(String((e as Error).message || e));
       } finally {
-        setDetailLoading(false);
+        if (!signal?.aborted) setDetailPeriodLoading(false);
       }
     },
-    [period, txPageSize],
+    [periodKey, txPageSize],
   );
 
+  const loadDetailHistory = useCallback(
+    async (id: number, opts?: { force?: boolean; signal?: AbortSignal }) => {
+      const force = !!opts?.force;
+      const signal = opts?.signal;
+      const cacheKey = `cat-detail:history:${id}`;
+      const cached = !force ? getCached<DetailHistory>(cacheKey) : undefined;
+      if (cached) {
+        setDetailHistory({ ...cached, categoryId: id });
+      }
+      setDetailHistoryLoading(true);
+      try {
+        const data = await fetchJsonCached<Omit<DetailHistory, "categoryId">>(
+          cacheKey,
+          `/api/categories/${id}?parts=history`,
+          { force, signal, ttlMs: force ? 0 : 60_000 },
+        );
+        if (signal?.aborted) return;
+        setDetailHistory({
+          categoryId: id,
+          months: data.months || [],
+          years: data.years || [],
+        });
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") return;
+      } finally {
+        if (!signal?.aborted) setDetailHistoryLoading(false);
+      }
+    },
+    [],
+  );
+
+  const loadDetail = useCallback(
+    async (id: number, opts?: { force?: boolean }) => {
+      await Promise.all([
+        loadDetailPeriod(id, { force: opts?.force }),
+        loadDetailHistory(id, { force: opts?.force }),
+      ]);
+    },
+    [loadDetailPeriod, loadDetailHistory],
+  );
+
+  const scheduleCategoryPrefetch = useCallback(
+    (id: number, kind?: string) => {
+      if (hoverPrefetchTimer.current) clearTimeout(hoverPrefetchTimer.current);
+      hoverPrefetchTimer.current = setTimeout(() => {
+        const pKey = `cat-detail:period:${id}:${periodKey}:${txPageSize}`;
+        prefetchJsonCached(
+          pKey,
+          `/api/categories/${id}?${periodKey}&parts=period&limit=${txPageSize}&offset=0`,
+          20_000,
+        );
+        if (!kind || kind === "expense") {
+          prefetchJsonCached(
+            `cat-detail:history:${id}`,
+            `/api/categories/${id}?parts=history`,
+            60_000,
+          );
+        }
+      }, 120);
+    },
+    [periodKey, txPageSize],
+  );
+
+  const cancelCategoryPrefetch = useCallback(() => {
+    if (hoverPrefetchTimer.current) {
+      clearTimeout(hoverPrefetchTimer.current);
+      hoverPrefetchTimer.current = null;
+    }
+  }, []);
+
   const loadMoreDetailTxs = useCallback(async () => {
-    if (selectedId == null || !detail || txLoadingMore) return;
-    const loaded = detail.transactions.length;
-    const total = detail.transaction_count ?? loaded;
+    if (selectedId == null || !activeDetailPeriod || txLoadingMore) return;
+    const loaded = activeDetailPeriod.transactions.length;
+    const total = activeDetailPeriod.transaction_count ?? loaded;
     if (loaded >= total) return;
     setTxLoadingMore(true);
     try {
       const res = await fetch(
-        `/api/categories/${selectedId}?${periodQuery(period)}&limit=${txPageSize}&offset=${loaded}`,
+        `/api/categories/${selectedId}?${periodKey}&parts=period&limit=${txPageSize}&offset=${loaded}`,
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not load more.");
       const nextRows = (data.transactions || []) as DetailTx[];
-      setDetail((d) => {
-        if (!d) return d;
+      setDetailPeriod((d) => {
+        if (!d || d.categoryId !== selectedId || d.periodKey !== periodKey) return d;
         const seen = new Set(d.transactions.map((t) => t.id));
         const appended = nextRows.filter((t) => !seen.has(t.id));
         return {
@@ -631,51 +982,77 @@ function CategoriesBody() {
     } finally {
       setTxLoadingMore(false);
     }
-  }, [selectedId, detail, txLoadingMore, period, txPageSize]);
+  }, [selectedId, activeDetailPeriod, txLoadingMore, periodKey, txPageSize]);
 
+  // Stage 1 loads once on mount (independent of period changes).
   useEffect(() => {
-    load().catch((e) => {
-      setErr(String(e.message || e));
-      setLoading(false);
+    loadStage1().catch((e) => {
+      setErr(String((e as Error).message || e));
+      setCatsLoading(false);
     });
-  }, [load]);
+  }, [loadStage1]);
 
+  // Stage 2 loads/revalidates whenever period changes, cancelling stale requests.
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadStage2({ signal: controller.signal });
+    return () => controller.abort();
+  }, [loadStage2]);
+
+  // Detail Stage 2a: period spent + transactions (cancels stale requests on rapid switches).
   useEffect(() => {
     if (selectedId == null) {
-      setDetail(null);
-      setDetailLoading(false);
+      setDetailPeriod(null);
+      setDetailPeriodLoading(false);
       setTxQuery("");
       closeTxDetail();
       return;
     }
     closeTxDetail();
     setTxQuery("");
-    loadDetail(selectedId).catch((e) => {
-      setErr(String(e.message || e));
-      setDetailLoading(false);
-    });
-  }, [selectedId, loadDetail, closeTxDetail]);
+    const controller = new AbortController();
+    void loadDetailPeriod(selectedId, { signal: controller.signal });
+    return () => controller.abort();
+  }, [selectedId, loadDetailPeriod, closeTxDetail]);
+
+  // Detail Stage 2b: all-time history chart & yearly breakdown (independent of period changes!).
+  const selectedKind = selectedCat?.kind;
+  useEffect(() => {
+    if (selectedId == null) {
+      setDetailHistory(null);
+      setDetailHistoryLoading(false);
+      return;
+    }
+    if (selectedKind && selectedKind !== "expense") {
+      setDetailHistory({ categoryId: selectedId, months: [], years: [] });
+      setDetailHistoryLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    void loadDetailHistory(selectedId, { signal: controller.signal });
+    return () => controller.abort();
+  }, [selectedId, selectedKind, loadDetailHistory]);
 
   const filteredDetailTxs = useMemo(() => {
-    const rows = detail?.transactions || [];
+    const rows = activeDetailPeriod?.transactions || [];
     if (!txQuery.trim()) return rows;
     return rows.filter((t) => detailTxMatchesQuery(t, txQuery));
-  }, [detail?.transactions, txQuery]);
+  }, [activeDetailPeriod?.transactions, txQuery]);
 
   const openInTransactionsHref = useMemo(() => {
-    if (!detail) return "/transactions";
+    if (selectedId == null) return "/transactions";
     const sp = periodToSearchParams(
       period,
       txListShareParams([
         {
           id: "cat-detail",
           kind: "category",
-          values: [String(detail.category.id)],
+          values: [String(selectedId)],
         },
       ]),
     );
     return `/transactions?${sp.toString()}`;
-  }, [detail, period]);
+  }, [selectedId, period]);
 
   const shownDetailTxTotal = useMemo(
     () => filteredDetailTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0),
@@ -683,8 +1060,9 @@ function CategoriesBody() {
   );
 
   const detailTxHasMore =
-    !!detail &&
-    detail.transactions.length < (detail.transaction_count ?? detail.transactions.length);
+    !!activeDetailPeriod &&
+    activeDetailPeriod.transactions.length <
+      (activeDetailPeriod.transaction_count ?? activeDetailPeriod.transactions.length);
 
   const listFiltering =
     listQuery.trim().length > 0 || filterOverspent || filterExcluded;
@@ -850,7 +1228,7 @@ function CategoriesBody() {
       color: DEFAULT_TAG_COLOR,
     });
     setOpen(false);
-    await load();
+    await refreshAll();
     if (id) setSelectedId(id);
   };
 
@@ -863,11 +1241,13 @@ function CategoriesBody() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Could not delete category.");
       setEditOpen(false);
+      setEditingCatId(null);
       if (selectedId === id) {
         setSelectedId(null);
-        setDetail(null);
+        setDetailPeriod(null);
+        setDetailHistory(null);
       }
-      await load();
+      await refreshAll();
     } catch (e) {
       const msg = String((e as Error).message || e);
       setErr(msg);
@@ -875,26 +1255,38 @@ function CategoriesBody() {
     }
   };
 
-  const openEdit = () => {
-    if (!detail) return;
-    const excluded = !!detail.category.excluded;
+  /** Opens Edit category instantaneously from Stage 1 metadata (no wait for aggregates). */
+  const openEdit = (catOrId?: Cat | number | null) => {
+    const target =
+      typeof catOrId === "number"
+        ? cats.find((c) => c.id === catOrId) || null
+        : catOrId || selectedCat;
+    if (!target) return;
+    const excluded = !!target.excluded;
     const monthly =
-      detail.monthly_budget != null ? detail.monthly_budget : detail.budget;
+      target.monthly_budget != null
+        ? Number(target.monthly_budget)
+        : activeDetailPeriod?.categoryId === target.id &&
+            activeDetailPeriod.monthly_budget != null
+          ? Number(activeDetailPeriod.monthly_budget)
+          : 0;
+    setEditingCatId(target.id);
     setEditForm({
-      name: detail.category.name,
-      icon: detail.category.icon || "📦",
-      kind: detail.category.kind || "expense",
+      name: target.name,
+      icon: target.icon || "📦",
+      kind: target.kind || "expense",
       budget: !excluded && monthly > 0 ? String(monthly) : "",
       excluded,
-      notes: detail.category.notes || "",
-      color: detail.category.color || DEFAULT_TAG_COLOR,
+      notes: target.notes || "",
+      color: target.color || DEFAULT_TAG_COLOR,
     });
     setEditErr("");
     setEditOpen(true);
   };
 
   const saveEdit = async () => {
-    if (!detail) return;
+    const targetId = editingCatId ?? selectedCat?.id ?? null;
+    if (targetId == null) return;
     const name = editForm.name.trim();
     if (!name) {
       setEditErr("Enter a name.");
@@ -917,18 +1309,20 @@ function CategoriesBody() {
     }
     setEditBusy(true);
     setEditErr("");
+    const nextIcon = editForm.icon.trim() || "📦";
+    const nextColor = editForm.color || DEFAULT_TAG_COLOR;
     try {
       const catRes = await fetch("/api/categories", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          id: detail.category.id,
+          id: targetId,
           name,
-          icon: editForm.icon.trim() || "📦",
+          icon: nextIcon,
           kind,
           excluded,
           notes,
-          color: editForm.color || DEFAULT_TAG_COLOR,
+          color: nextColor,
         }),
       });
       const catData = await catRes.json();
@@ -938,15 +1332,36 @@ function CategoriesBody() {
         const budRes = await fetch("/api/budgets", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ category_id: detail.category.id, amount: budgetAmount }),
+          body: JSON.stringify({ category_id: targetId, amount: budgetAmount }),
         });
         const budData = await budRes.json();
         if (!budRes.ok) throw new Error(budData.error || "Could not save budget.");
       }
 
+      // Optimistically update Stage 1 metadata immediately.
+      setCats((list) =>
+        list.map((c) =>
+          c.id === targetId
+            ? {
+                ...c,
+                name,
+                icon: nextIcon,
+                kind: kind as Cat["kind"],
+                excluded,
+                notes,
+                color: nextColor,
+                monthly_budget: kind === "expense" && !excluded ? budgetAmount : 0,
+              }
+            : c,
+        ),
+      );
+
       setEditOpen(false);
-      await load();
-      await loadDetail(detail.category.id);
+      setEditingCatId(null);
+      await refreshAll();
+      if (selectedId === targetId) {
+        await loadDetail(targetId, { force: true });
+      }
     } catch (e) {
       setEditErr(String((e as Error).message || e));
     } finally {
@@ -956,26 +1371,12 @@ function CategoriesBody() {
 
   const saveCategoryColor = async (id: number, color: string) => {
     const next = color || DEFAULT_TAG_COLOR;
-    const prevBudget = budgetRows.find((r) => r.category_id === id)?.color;
-    const prevIncome = incomeRows.find((r) => r.category_id === id)?.color;
-    const prevTransfer = transferRows.find((r) => r.category_id === id)?.color;
-    const prevDetail = detail?.category.id === id ? detail.category.color : undefined;
+    const prevColor = cats.find((c) => c.id === id)?.color;
 
-    setBudgetRows((list) =>
-      list.map((r) => (r.category_id === id ? { ...r, color: next } : r)),
+    setCats((list) =>
+      list.map((c) => (c.id === id ? { ...c, color: next } : c)),
     );
-    setIncomeRows((list) =>
-      list.map((r) => (r.category_id === id ? { ...r, color: next } : r)),
-    );
-    setTransferRows((list) =>
-      list.map((r) => (r.category_id === id ? { ...r, color: next } : r)),
-    );
-    setDetail((d) =>
-      d && d.category.id === id
-        ? { ...d, category: { ...d.category, color: next } }
-        : d,
-    );
-    setEditForm((f) => (detail?.category.id === id ? { ...f, color: next } : f));
+    setEditForm((f) => (editingCatId === id ? { ...f, color: next } : f));
 
     try {
       const res = await fetch("/api/categories", {
@@ -985,26 +1386,12 @@ function CategoriesBody() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Could not save color.");
+      invalidateCache("categories:");
+      invalidateCache("budgets:");
+      invalidateCache(`cat-detail:period:${id}:`);
     } catch (e) {
-      setBudgetRows((list) =>
-        list.map((r) =>
-          r.category_id === id ? { ...r, color: prevBudget } : r,
-        ),
-      );
-      setIncomeRows((list) =>
-        list.map((r) =>
-          r.category_id === id ? { ...r, color: prevIncome } : r,
-        ),
-      );
-      setTransferRows((list) =>
-        list.map((r) =>
-          r.category_id === id ? { ...r, color: prevTransfer } : r,
-        ),
-      );
-      setDetail((d) =>
-        d && d.category.id === id
-          ? { ...d, category: { ...d.category, color: prevDetail } }
-          : d,
+      setCats((list) =>
+        list.map((c) => (c.id === id ? { ...c, color: prevColor } : c)),
       );
       toast(String((e as Error).message || e), { tone: "bad" });
     }
@@ -1013,7 +1400,7 @@ function CategoriesBody() {
   const setCategoryForDetailTx = async (tx: DetailTx, cat: Cat | null) => {
     const staysHere = cat?.id != null && selectedId != null && cat.id === selectedId;
     // Optimistically update; drop the row when it leaves this category.
-    setDetail((d) =>
+    setDetailPeriod((d) =>
       d
         ? {
             ...d,
@@ -1038,16 +1425,16 @@ function CategoriesBody() {
       body: JSON.stringify({ id: tx.id, category_id: cat?.id ?? null }),
     });
     if (!res.ok && selectedId != null) {
-      loadDetail(selectedId).catch(() => null);
+      loadDetail(selectedId, { force: true }).catch(() => null);
       return;
     }
     // Refresh list amounts/order for the active period filter.
-    await load();
-    if (selectedId != null) loadDetail(selectedId).catch(() => null);
+    await refreshAll();
+    if (selectedId != null) loadDetail(selectedId, { force: true }).catch(() => null);
   };
 
   const setTagsForDetailTx = async (tx: DetailTx, next: Tag[]) => {
-    setDetail((d) =>
+    setDetailPeriod((d) =>
       d
         ? {
             ...d,
@@ -1063,12 +1450,15 @@ function CategoriesBody() {
       body: JSON.stringify({ id: tx.id, tag_ids: next.map((t) => t.id) }),
     });
     if (!res.ok && selectedId != null) {
-      loadDetail(selectedId).catch(() => null);
+      loadDetailPeriod(selectedId, { force: true }).catch(() => null);
+      return;
     }
+    invalidateCache("tags:period:");
+    invalidateCache(`cat-detail:period:${selectedId}:`);
   };
 
   const saveRowNotes = async (tx: DetailTx, notes: string) => {
-    setDetail((d) =>
+    setDetailPeriod((d) =>
       d
         ? {
             ...d,
@@ -1085,9 +1475,10 @@ function CategoriesBody() {
       body: JSON.stringify({ id: tx.id, notes }),
     });
     if (!res.ok) {
-      if (selectedId != null) loadDetail(selectedId).catch(() => null);
+      if (selectedId != null) loadDetailPeriod(selectedId, { force: true }).catch(() => null);
       throw new Error("Could not update notes.");
     }
+    invalidateCache(`cat-detail:period:${selectedId}:`);
   };
 
   const rememberCategory = (cat: Cat) => {
@@ -1096,6 +1487,7 @@ function CategoriesBody() {
         ? list
         : [...list, cat].sort((a, b) => a.name.localeCompare(b.name)),
     );
+    invalidateCache("categories:");
   };
 
   const rememberAccount = (account: AccountOption) => {
@@ -1104,21 +1496,28 @@ function CategoriesBody() {
         ? list
         : [...list, account].sort((a, b) => a.name.localeCompare(b.name)),
     );
+    invalidateCache("accounts:");
   };
 
   const rememberTag = (tag: Tag) => {
-    setAllTags((list) =>
+    setBaseTags((list) =>
       list.some((t) => t.id === tag.id)
         ? list
         : [...list, tag].sort((a, b) => a.name.localeCompare(b.name)),
     );
+    setTagSpendState((cur) =>
+      cur && !cur.tags.some((t) => t.id === tag.id)
+        ? { ...cur, tags: [...cur.tags, tag].sort((a, b) => a.name.localeCompare(b.name)) }
+        : cur,
+    );
+    invalidateCache("tags:");
   };
 
   const refreshAfterTxMutation = async (opts?: { closeIfLeftCategory?: boolean }) => {
-    await load();
+    await refreshAll();
     if (selectedId != null) {
       try {
-        await loadDetail(selectedId);
+        await loadDetail(selectedId, { force: true });
       } catch {
         /* ignore */
       }
@@ -1186,8 +1585,8 @@ function CategoriesBody() {
     }
     if (overrides?.close) {
       closeTxDetail();
-      await load();
-      if (selectedId != null) loadDetail(selectedId).catch(() => null);
+      await refreshAll();
+      if (selectedId != null) loadDetail(selectedId, { force: true }).catch(() => null);
       return true;
     }
     await refreshAfterTxMutation({ closeIfLeftCategory: true });
@@ -1229,8 +1628,8 @@ function CategoriesBody() {
       return;
     }
     closeTxDetail();
-    await load();
-    if (selectedId != null) loadDetail(selectedId).catch(() => null);
+    await refreshAll();
+    if (selectedId != null) loadDetail(selectedId, { force: true }).catch(() => null);
   };
 
   const openSplitEditor = (parent: PanelTx) => {
@@ -1280,8 +1679,8 @@ function CategoriesBody() {
       setSplitParent(null);
       // After split, parent is no longer a leaf in this category list; close panel.
       closeTxDetail();
-      await load();
-      if (selectedId != null) await loadDetail(selectedId);
+      await refreshAll();
+      if (selectedId != null) await loadDetail(selectedId, { force: true });
     } catch (e) {
       setSplitErr(String((e as Error).message || e));
     } finally {
@@ -1333,7 +1732,10 @@ function CategoriesBody() {
         setErr(data.error || "Could not add tag.");
         return;
       }
-      setAllTags(data.tags || []);
+      const nextTags = (data.tags || []) as Tag[];
+      setBaseTags(nextTags);
+      setTagSpendState({ periodKey, tags: nextTags });
+      invalidateCache("tags:");
       setNewTag("");
       setNewTagColor(DEFAULT_TAG_COLOR);
     } finally {
@@ -1361,7 +1763,10 @@ function CategoriesBody() {
         setErr(data.error || "Could not update tag.");
         return;
       }
-      setAllTags(data.tags || []);
+      const nextTags = (data.tags || []) as Tag[];
+      setBaseTags(nextTags);
+      setTagSpendState({ periodKey, tags: nextTags });
+      invalidateCache("tags:");
       cancelEditTag();
     } finally {
       setTagBusy(false);
@@ -1381,7 +1786,10 @@ function CategoriesBody() {
         return;
       }
       if (editingTagId === id) cancelEditTag();
-      setAllTags(data.tags || []);
+      const nextTags = (data.tags || []) as Tag[];
+      setBaseTags(nextTags);
+      setTagSpendState({ periodKey, tags: nextTags });
+      invalidateCache("tags:");
     } finally {
       setTagBusy(false);
     }
@@ -1548,14 +1956,19 @@ function CategoriesBody() {
             selectedId != null && "hidden border-r border-border md:flex",
           )}
         >
+          <ShimmerBar active={catsLoading || aggregatesLoading || tagSpendLoading} />
           <div className="finn-scroll-breath min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-5">
             {/* Summary + filters */}
             <div className="mb-5 flex flex-wrap items-center gap-4 rounded-2xl border border-border bg-gradient-to-br from-card to-muted/40 px-5 py-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]">
               <div className="min-w-0 shrink-0">
-                {loading ? (
-                  <ShimmerText className="mono text-[1.625rem] font-semibold tracking-[-0.03em]">
-                    Loading…
-                  </ShimmerText>
+                {catsLoading || !aggregatesReady ? (
+                  <div className="flex items-center gap-2.5">
+                    <ShimmerBlock className="h-7 w-28 rounded-lg" />
+                    <span className="text-sm font-medium text-muted-foreground">spent</span>
+                    {!catsLoading ? (
+                      <ShimmerText className="text-xs font-medium">Calculating…</ShimmerText>
+                    ) : null}
+                  </div>
                 ) : (
                   <p className="mono text-[1.625rem] font-semibold tracking-[-0.03em] tabular-nums text-foreground">
                     {money(spentTotal)}
@@ -1565,9 +1978,11 @@ function CategoriesBody() {
                   </p>
                 )}
                 <p className="mt-1 text-[0.8125rem] text-muted-foreground">
-                  {loading
-                    ? "Loading categories…"
-                    : `${periodText}${budgetTotal > 0 ? ` · ${money(budgetTotal)} budget for period` : ""}`}
+                  {catsLoading ? (
+                    <ShimmerBlock className="h-3.5 w-44 rounded" />
+                  ) : (
+                    `${periodText}${budgetTotal > 0 ? ` · ${money(budgetTotal)} budget for period` : ""}`
+                  )}
                 </p>
               </div>
 
@@ -1613,7 +2028,7 @@ function CategoriesBody() {
                     />
                     <span>Excluded</span>
                   </label>
-                  {listFiltering && !loading ? (
+                  {listFiltering && !catsLoading ? (
                     <span className="text-[0.75rem] text-muted-foreground">
                       {listMatchCount} match{listMatchCount === 1 ? "" : "es"}
                     </span>
@@ -1621,16 +2036,20 @@ function CategoriesBody() {
                 </div>
               </div>
 
-              {!loading && budgetTotal > 0 ? (
+              {!catsLoading && budgetTotal > 0 ? (
                 <div className="ml-auto shrink-0">
-                  <BudgetRing spent={spentTotal} budgeted={budgetTotal} size={76} />
+                  {aggregatesReady ? (
+                    <BudgetRing spent={spentTotal} budgeted={budgetTotal} size={76} />
+                  ) : (
+                    <ShimmerBlock className="size-[76px] rounded-full" />
+                  )}
                 </div>
               ) : null}
             </div>
 
             {/* Column headers */}
             {!filterExcluded ? (
-            <div className="mb-1 hidden grid-cols-[minmax(0,1.4fr)_5.5rem_minmax(7rem,1fr)_8.75rem] items-center gap-3 px-3 sm:grid">
+            <div className="mb-1 hidden grid-cols-[minmax(0,1.4fr)_5.5rem_minmax(7rem,1fr)_8.75rem_2rem] items-center gap-3 px-3 sm:grid">
               <CatSortHeader
                 label="Category"
                 active={catSort.key === "name"}
@@ -1659,87 +2078,136 @@ function CategoriesBody() {
                 align="right"
                 onClick={() => toggleCatSort("consumed")}
               />
+              <span aria-hidden />
             </div>
             ) : null}
 
             {!filterExcluded ? (
             <div className="overflow-hidden rounded-2xl border border-border/80 bg-card">
-              <p className="border-b border-border/60 px-4 py-2 text-[0.6875rem] font-semibold tracking-wide text-muted-foreground">
-                Regular categories
-              </p>
+              <div className="flex items-center justify-between gap-2 border-b border-border/60 px-4 py-2">
+                <p className="text-[0.6875rem] font-semibold tracking-wide text-muted-foreground">
+                  Regular categories
+                </p>
+                {!catsLoading && !aggregatesReady ? (
+                  <ShimmerText className="text-[0.6875rem] font-medium">
+                    Calculating period totals…
+                  </ShimmerText>
+                ) : null}
+              </div>
               <ul>
-                {includedRows.map((row) => {
-                  const active = row.category_id === selectedId;
-                  const hasBudget = row.threshold > 0;
-                  return (
-                    <li key={row.category_id}>
-                      <div
-                        className={cn(
-                          "finn-table-row flex w-full items-center gap-2 border-b border-border/50 pl-3 transition-colors hover:bg-black/[0.015]",
-                          active && "copilot-row-active",
-                        )}
+                {catsLoading ? (
+                  <CategoryListRowsSkeleton count={8} />
+                ) : (
+                  includedRows.map((row) => {
+                    const active = row.category_id === selectedId;
+                    const hasBudget = row.threshold > 0;
+                    return (
+                      <li
+                        key={row.category_id}
+                        onPointerEnter={() =>
+                          scheduleCategoryPrefetch(row.category_id, row.kind)
+                        }
+                        onPointerLeave={cancelCategoryPrefetch}
                       >
-                        <FinnColorPicker
-                          swatch
-                          value={row.color || DEFAULT_TAG_COLOR}
-                          fallback={DEFAULT_TAG_COLOR}
-                          label={`Color for ${row.name}`}
-                          onChange={(color) => void saveCategoryColor(row.category_id, color)}
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSelectedId((id) =>
-                              id === row.category_id ? null : row.category_id,
-                            )
-                          }
-                          className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-0 pr-3 text-left sm:grid-cols-[minmax(0,1.4fr)_5.5rem_minmax(7rem,1fr)_8.75rem]"
+                        <div
+                          className={cn(
+                            "group finn-table-row flex w-full items-center gap-2 border-b border-border/50 pr-2 pl-3 transition-colors hover:bg-black/[0.015]",
+                            active && "copilot-row-active",
+                          )}
                         >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <span className="text-base leading-none">{row.icon}</span>
-                            <span className="truncate text-[0.8125rem] font-medium text-foreground">
-                              {row.name}
+                          <FinnColorPicker
+                            swatch
+                            value={row.color || DEFAULT_TAG_COLOR}
+                            fallback={DEFAULT_TAG_COLOR}
+                            label={`Color for ${row.name}`}
+                            onChange={(color) => void saveCategoryColor(row.category_id, color)}
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedId((id) =>
+                                id === row.category_id ? null : row.category_id,
+                              )
+                            }
+                            className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-0 pr-1 text-left sm:grid-cols-[minmax(0,1.4fr)_5.5rem_minmax(7rem,1fr)_8.75rem]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <span className="text-base leading-none">{row.icon}</span>
+                              <span className="truncate text-[0.8125rem] font-medium text-foreground">
+                                {row.name}
+                              </span>
                             </span>
-                          </span>
-                          <span className="mono hidden text-right text-[0.8125rem] tabular-nums text-foreground sm:block">
-                            {money(row.spent)}
-                          </span>
-                          <span className="hidden sm:block">
-                            {hasBudget ? (
-                              <SpendTrack
-                                size="sm"
-                                spent={row.spent}
-                                budgeted={row.threshold}
-                                color={row.color}
-                                axisMaxPct={pinnedAxisMaxPct}
-                              />
-                            ) : (
-                              <EmptySpendTrack size="sm" color={row.color} />
+                            <span className="mono hidden text-right text-[0.8125rem] tabular-nums text-foreground sm:block">
+                              {aggregatesReady ? (
+                                money(row.spent)
+                              ) : (
+                                <ShimmerBlock className="h-3.5 w-14 rounded" />
+                              )}
+                            </span>
+                            <span className="hidden sm:block">
+                              {aggregatesReady ? (
+                                hasBudget ? (
+                                  <SpendTrack
+                                    size="sm"
+                                    spent={row.spent}
+                                    budgeted={row.threshold}
+                                    color={row.color}
+                                    axisMaxPct={pinnedAxisMaxPct}
+                                  />
+                                ) : (
+                                  <EmptySpendTrack size="sm" color={row.color} />
+                                )
+                              ) : (
+                                <ShimmerBlock className="block h-2 w-full rounded-full" />
+                              )}
+                            </span>
+                            <span className="mono text-right text-[0.8125rem] tabular-nums text-muted-foreground">
+                              <span className="sm:hidden">
+                                {aggregatesReady ? (
+                                  `${money(row.spent)} / `
+                                ) : (
+                                  <>
+                                    <ShimmerBlock className="mr-1 h-3.5 w-11 rounded" />
+                                    {"/ "}
+                                  </>
+                                )}
+                              </span>
+                              {hasBudget ? (
+                                <>
+                                  {money(row.threshold)}{" "}
+                                  {aggregatesReady ? (
+                                    <span className="text-muted-foreground/80">
+                                      ({Math.round(spendPercent(row.spent, row.threshold))}%)
+                                    </span>
+                                  ) : (
+                                    <ShimmerBlock className="ml-0.5 h-3.5 w-9 rounded" />
+                                  )}
+                                </>
+                              ) : (
+                                "-"
+                              )}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(row.category_id)}
+                            aria-label={`Edit ${row.name}`}
+                            title={`Edit ${row.name}`}
+                            className={cn(
+                              "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground",
+                              active
+                                ? "opacity-100"
+                                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
                             )}
-                          </span>
-                          <span className="mono text-right text-[0.8125rem] tabular-nums text-muted-foreground">
-                            <span className="sm:hidden">{money(row.spent)} / </span>
-                            {hasBudget ? (
-                              <>
-                                {money(row.threshold)}{" "}
-                                <span className="text-muted-foreground/80">
-                                  ({Math.round(spendPercent(row.spent, row.threshold))}%)
-                                </span>
-                              </>
-                            ) : (
-                              "-"
-                            )}
-                          </span>
-                        </button>
-                      </div>
-                    </li>
-                  );
-                })}
-                {loading ? (
-                  <li className="px-4 py-10 text-center text-sm">
-                    <ShimmerText>Loading categories…</ShimmerText>
-                  </li>
-                ) : includedRows.length === 0 ? (
+                          >
+                            <Pencil className="size-3.5" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })
+                )}
+                {!catsLoading && includedRows.length === 0 ? (
                   <li className="px-4 py-10 text-center text-sm text-muted-foreground">
                     {listFiltering
                       ? "No regular categories match these filters."
@@ -1762,17 +2230,27 @@ function CategoriesBody() {
                     Excluded from monthly budget
                   </p>
                   <p className="mono text-[0.6875rem] font-semibold tabular-nums text-[color:var(--excluded-category-text)]">
-                    {money(excludedTotal)}
+                    {aggregatesReady ? (
+                      money(excludedTotal)
+                    ) : (
+                      <ShimmerBlock className="h-3.5 w-14 rounded" />
+                    )}
                   </p>
                 </div>
                 <ul>
                   {excludedRows.map((row) => {
                     const active = row.category_id === selectedId;
                     return (
-                      <li key={row.category_id}>
+                      <li
+                        key={row.category_id}
+                        onPointerEnter={() =>
+                          scheduleCategoryPrefetch(row.category_id, row.kind)
+                        }
+                        onPointerLeave={cancelCategoryPrefetch}
+                      >
                         <div
                           className={cn(
-                            "finn-table-row flex w-full items-center gap-2 border-b border-border/50 pl-3 text-[color:var(--excluded-category-text)] transition-colors hover:bg-black/[0.015]",
+                            "group finn-table-row flex w-full items-center gap-2 border-b border-border/50 pr-2 pl-3 text-[color:var(--excluded-category-text)] transition-colors hover:bg-black/[0.015]",
                             active && "copilot-row-active",
                           )}
                         >
@@ -1790,7 +2268,7 @@ function CategoriesBody() {
                                 id === row.category_id ? null : row.category_id,
                               )
                             }
-                            className="flex min-w-0 flex-1 items-center gap-2.5 py-0 pr-3 text-left"
+                            className="flex min-w-0 flex-1 items-center gap-2.5 py-0 pr-1 text-left"
                           >
                             <span className="text-base leading-none">{row.icon}</span>
                             <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-medium">
@@ -1806,8 +2284,26 @@ function CategoriesBody() {
                               Excluded
                             </span>
                             <span className="mono text-[0.8125rem] tabular-nums">
-                              {money(row.spent)}
+                              {aggregatesReady ? (
+                                money(row.spent)
+                              ) : (
+                                <ShimmerBlock className="h-3.5 w-14 rounded" />
+                              )}
                             </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(row.category_id)}
+                            aria-label={`Edit ${row.name}`}
+                            title={`Edit ${row.name}`}
+                            className={cn(
+                              "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground",
+                              active
+                                ? "opacity-100"
+                                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+                            )}
+                          >
+                            <Pencil className="size-3.5" />
                           </button>
                         </div>
                       </li>
@@ -1829,17 +2325,27 @@ function CategoriesBody() {
                     Income
                   </p>
                   <p className="mono text-[0.6875rem] font-semibold tabular-nums text-muted-foreground">
-                    {money(incomeTotal)}
+                    {aggregatesReady ? (
+                      money(incomeTotal)
+                    ) : (
+                      <ShimmerBlock className="h-3.5 w-14 rounded" />
+                    )}
                   </p>
                 </div>
                 <ul>
                   {incomeSorted.map((row) => {
                     const active = row.category_id === selectedId;
                     return (
-                      <li key={row.category_id}>
+                      <li
+                        key={row.category_id}
+                        onPointerEnter={() =>
+                          scheduleCategoryPrefetch(row.category_id, row.kind)
+                        }
+                        onPointerLeave={cancelCategoryPrefetch}
+                      >
                         <div
                           className={cn(
-                            "finn-table-row flex w-full items-center gap-2 border-b border-border/50 pl-3 transition-colors hover:bg-black/[0.015]",
+                            "group finn-table-row flex w-full items-center gap-2 border-b border-border/50 pr-2 pl-3 transition-colors hover:bg-black/[0.015]",
                             active && "copilot-row-active",
                           )}
                         >
@@ -1857,15 +2363,33 @@ function CategoriesBody() {
                                 id === row.category_id ? null : row.category_id,
                               )
                             }
-                            className="flex min-w-0 flex-1 items-center gap-2.5 py-0 pr-3 text-left"
+                            className="flex min-w-0 flex-1 items-center gap-2.5 py-0 pr-1 text-left"
                           >
                             <span className="text-base leading-none">{row.icon}</span>
                             <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-medium">
                               {row.name}
                             </span>
                             <span className="mono text-[0.8125rem] tabular-nums text-good">
-                              {money(row.amount)}
+                              {aggregatesReady ? (
+                                money(row.amount)
+                              ) : (
+                                <ShimmerBlock className="h-3.5 w-14 rounded" />
+                              )}
                             </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(row.category_id)}
+                            aria-label={`Edit ${row.name}`}
+                            title={`Edit ${row.name}`}
+                            className={cn(
+                              "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground",
+                              active
+                                ? "opacity-100"
+                                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+                            )}
+                          >
+                            <Pencil className="size-3.5" />
                           </button>
                         </div>
                       </li>
@@ -1882,17 +2406,27 @@ function CategoriesBody() {
                     Transfers
                   </p>
                   <p className="mono text-[0.6875rem] font-semibold tabular-nums text-muted-foreground">
-                    {money(transferTotal)}
+                    {aggregatesReady ? (
+                      money(transferTotal)
+                    ) : (
+                      <ShimmerBlock className="h-3.5 w-14 rounded" />
+                    )}
                   </p>
                 </div>
                 <ul>
                   {transferSorted.map((row) => {
                     const active = row.category_id === selectedId;
                     return (
-                      <li key={row.category_id}>
+                      <li
+                        key={row.category_id}
+                        onPointerEnter={() =>
+                          scheduleCategoryPrefetch(row.category_id, row.kind)
+                        }
+                        onPointerLeave={cancelCategoryPrefetch}
+                      >
                         <div
                           className={cn(
-                            "finn-table-row flex w-full items-center gap-2 border-b border-border/50 pl-3 transition-colors hover:bg-black/[0.015]",
+                            "group finn-table-row flex w-full items-center gap-2 border-b border-border/50 pr-2 pl-3 transition-colors hover:bg-black/[0.015]",
                             active && "copilot-row-active",
                           )}
                         >
@@ -1910,15 +2444,33 @@ function CategoriesBody() {
                                 id === row.category_id ? null : row.category_id,
                               )
                             }
-                            className="flex min-w-0 flex-1 items-center gap-2.5 py-0 pr-3 text-left"
+                            className="flex min-w-0 flex-1 items-center gap-2.5 py-0 pr-1 text-left"
                           >
                             <span className="text-base leading-none">{row.icon}</span>
                             <span className="min-w-0 flex-1 truncate text-[0.8125rem] font-medium">
                               {row.name}
                             </span>
                             <span className="mono text-[0.8125rem] tabular-nums text-foreground">
-                              {money(row.amount)}
+                              {aggregatesReady ? (
+                                money(row.amount)
+                              ) : (
+                                <ShimmerBlock className="h-3.5 w-14 rounded" />
+                              )}
                             </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(row.category_id)}
+                            aria-label={`Edit ${row.name}`}
+                            title={`Edit ${row.name}`}
+                            className={cn(
+                              "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground",
+                              active
+                                ? "opacity-100"
+                                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+                            )}
+                          >
+                            <Pencil className="size-3.5" />
                           </button>
                         </div>
                       </li>
@@ -1958,7 +2510,11 @@ function CategoriesBody() {
                           {t.name}
                         </span>
                         <span className="mono shrink-0 text-[0.8125rem] tabular-nums text-foreground">
-                          {money(Number(t.spent) || 0)}
+                          {tagSpendReady ? (
+                            money(Number(t.spent) || 0)
+                          ) : (
+                            <ShimmerBlock className="h-3.5 w-12 rounded" />
+                          )}
                         </span>
                       </button>
                     </li>
@@ -2084,19 +2640,37 @@ function CategoriesBody() {
             </div>
             ) : null}
 
-            {!loading ? <FinnVanityComponent className="mb-2" /> : null}
+            {!catsLoading ? <FinnVanityComponent className="mb-2" /> : null}
           </div>
         </section>
 
-        {/* Detail pane: only when a row is selected; resizable + collapsible */}
-        {selectedId != null && detailLoading && !detail ? (
-          <DetailPanelShell width={detailWidth} resize={resizeHandlers}>
-            <div className="flex h-full items-center justify-center p-6">
-              <ShimmerText className="text-sm">Loading details…</ShimmerText>
-            </div>
-          </DetailPanelShell>
-        ) : null}
-        {selectedId != null && detail ? (
+        {/* Detail pane: opens instantaneously from Stage 1 metadata while aggregates & transactions stream in */}
+        {selectedId != null ? (() => {
+          const cat = selectedCat;
+          const monthlyBudget =
+            cat && cat.kind === "expense" && !cat.excluded
+              ? Number(
+                  cat.monthly_budget ??
+                    activeDetailPeriod?.monthly_budget ??
+                    0,
+                )
+              : 0;
+          const scaledBudget =
+            activeDetailPeriod?.budget != null
+              ? activeDetailPeriod.budget
+              : Math.round(monthlyBudget * scale * 100) / 100;
+          const listKnownSpent =
+            aggregatesReady && cat
+              ? cat.kind === "income"
+                ? periodAggs!.incomeByCat[cat.id] ?? 0
+                : cat.kind === "transfer"
+                  ? periodAggs!.transferByCat[cat.id] ?? 0
+                  : periodAggs!.spentByCat[cat.id] ?? 0
+              : null;
+          const resolvedSpent =
+            activeDetailPeriod != null ? activeDetailPeriod.spent : listKnownSpent;
+
+          return (
           <DetailPanelShell width={detailWidth} resize={resizeHandlers}>
             <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-2">
               <Button
@@ -2128,180 +2702,210 @@ function CategoriesBody() {
                 <X className="size-4" />
               </Button>
             </div>
+            <ShimmerBar active={detailPeriodLoading || detailHistoryLoading} />
 
-            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-4">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2.5">
-                  <FinnColorPicker
-                    swatch
-                    className="size-6 rounded-md"
-                    value={detail.category.color || DEFAULT_TAG_COLOR}
-                    fallback={DEFAULT_TAG_COLOR}
-                    label={`Color for ${detail.category.name}`}
-                    onChange={(color) => void saveCategoryColor(detail.category.id, color)}
-                  />
-                  <span className="text-xl leading-none">{detail.category.icon}</span>
-                  <h2 className="truncate text-lg font-semibold tracking-[-0.02em]">
-                    {detail.category.name}
-                  </h2>
-                </div>
-                {detail.category.excluded ? (
-                  <p
-                    className="mt-2 inline-flex rounded-full px-2 py-0.5 text-[0.6875rem] font-semibold"
-                    style={{
-                      background: "var(--excluded-category)",
-                      color: "var(--excluded-category-fg)",
-                    }}
-                  >
-                    Excluded from monthly budget
-                  </p>
-                ) : null}
-                {detail.category.notes?.trim() ? (
-                  <p className="mt-2 rounded-lg bg-muted/50 px-2.5 py-2 whitespace-pre-wrap text-[0.8125rem] leading-snug text-muted-foreground">
-                    {detail.category.notes.trim()}
-                  </p>
-                ) : null}
-                <p className="mt-2 text-[0.8125rem] text-muted-foreground">
-                  Spent · {detail.label || periodText}
-                  {typeof detail.transaction_count === "number"
-                    ? ` · ${detail.transaction_count} transaction${detail.transaction_count === 1 ? "" : "s"}`
-                    : ""}
-                </p>
-                <p className="mono mt-0.5 text-[1.75rem] font-semibold tracking-[-0.03em] tabular-nums">
-                  {money(detail.spent)}
-                  {!detail.category.excluded && detail.budget > 0 ? (
-                    <span className="text-[0.9375rem] font-medium text-muted-foreground">
-                      {" "}
-                      / {money(detail.budget)}
-                    </span>
+            {cat ? (
+              <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5">
+                    <FinnColorPicker
+                      swatch
+                      className="size-6 rounded-md"
+                      value={cat.color || DEFAULT_TAG_COLOR}
+                      fallback={DEFAULT_TAG_COLOR}
+                      label={`Color for ${cat.name}`}
+                      onChange={(color) => void saveCategoryColor(cat.id, color)}
+                    />
+                    <span className="text-xl leading-none">{cat.icon}</span>
+                    <h2 className="truncate text-lg font-semibold tracking-[-0.02em]">
+                      {cat.name}
+                    </h2>
+                  </div>
+                  {cat.excluded ? (
+                    <p
+                      className="mt-2 inline-flex rounded-full px-2 py-0.5 text-[0.6875rem] font-semibold"
+                      style={{
+                        background: "var(--excluded-category)",
+                        color: "var(--excluded-category-fg)",
+                      }}
+                    >
+                      Excluded from monthly budget
+                    </p>
                   ) : null}
-                </p>
+                  {cat.notes?.trim() ? (
+                    <p className="mt-2 rounded-lg bg-muted/50 px-2.5 py-2 whitespace-pre-wrap text-[0.8125rem] leading-snug text-muted-foreground">
+                      {cat.notes.trim()}
+                    </p>
+                  ) : null}
+                  <p className="mt-2 flex flex-wrap items-center gap-1.5 text-[0.8125rem] text-muted-foreground">
+                    <span>Spent · {activeDetailPeriod?.label || periodText}</span>
+                    {activeDetailPeriod &&
+                    typeof activeDetailPeriod.transaction_count === "number" ? (
+                      <span>
+                        · {activeDetailPeriod.transaction_count} transaction
+                        {activeDetailPeriod.transaction_count === 1 ? "" : "s"}
+                      </span>
+                    ) : detailPeriodLoading ? (
+                      <ShimmerBlock className="h-3.5 w-20 rounded" />
+                    ) : null}
+                  </p>
+                  <div className="mono mt-0.5 flex items-baseline gap-1.5 text-[1.75rem] font-semibold tracking-[-0.03em] tabular-nums">
+                    {resolvedSpent != null ? (
+                      <span>{money(resolvedSpent)}</span>
+                    ) : (
+                      <ShimmerBlock className="my-1 h-7 w-28 rounded-lg" />
+                    )}
+                    {!cat.excluded && scaledBudget > 0 ? (
+                      <span className="text-[0.9375rem] font-medium text-muted-foreground">
+                        / {money(scaledBudget)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => openEdit(cat)}
+                >
+                  Edit
+                </Button>
               </div>
-              <Button type="button" variant="outline" size="sm" onClick={openEdit}>
-                Edit
-              </Button>
-            </div>
+            ) : (
+              <CategoryDetailHeaderSkeleton />
+            )}
 
             <div className="finn-scroll-breath min-h-0 flex-1 overflow-y-auto px-5 py-4">
-              {detail.category.kind === "expense" ? (
-                <>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <p className="text-xs font-medium text-muted-foreground">
-                      Monthly spend
-                    </p>
-                  </div>
-                  <MonthBars
-                    months={detail.months}
-                    selectedKeys={selectedChartKeys}
-                    onSelect={(key, e) => {
-                      const additive = e.metaKey || e.ctrlKey;
-                      if (additive) {
-                        const anchor =
-                          chartAnchorRef.current ||
-                          (period.mode === "month"
-                            ? period.month
-                            : period.mode === "range"
-                              ? period.from.slice(0, 7)
-                              : key);
-                        chartAnchorRef.current = anchor;
-                        const bounds = rangeFromMonths(anchor, key);
-                        setPeriod({ mode: "range", from: bounds.from, to: bounds.to });
-                        return;
-                      }
-                      chartAnchorRef.current = key;
-                      if (period.mode === "month" && period.month === key) {
-                        chartAnchorRef.current = null;
-                        setPeriod(defaultPeriod());
-                        return;
-                      }
-                      setPeriod({ mode: "month", month: key });
-                    }}
-                    budget={
-                      !detail.category.excluded &&
-                      (detail.monthly_budget ?? detail.budget) > 0
-                        ? detail.monthly_budget ?? detail.budget
-                        : undefined
-                    }
-                  />
-                  {detail.years.length > 0 ? (
-                    <div className="mt-6 overflow-hidden rounded-xl border border-border">
-                      <div className="grid grid-cols-3 gap-2 border-b border-border bg-muted/40 px-3 py-2 text-[0.6875rem] font-medium text-muted-foreground">
-                        <span />
-                        <span className="text-right">Spent / year</span>
-                        <span className="text-right">Avg monthly</span>
-                      </div>
-                      {detail.years.map((y) => (
-                        <div
-                          key={y.year}
-                          className="finn-table-row grid grid-cols-3 gap-2 border-b border-border/60 px-3 text-[0.8125rem] last:border-0"
-                        >
-                          <span className="font-medium">{y.year}</span>
-                          <span className="mono text-right tabular-nums">{money(y.spent)}</span>
-                          <span className="mono text-right tabular-nums text-muted-foreground">
-                            {money(y.avg)}
-                          </span>
-                        </div>
-                      ))}
+              {!cat || cat.kind === "expense" ? (
+                activeDetailHistory ? (
+                  <>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <p className="text-xs font-medium text-muted-foreground">
+                        Monthly spend
+                      </p>
                     </div>
-                  ) : null}
-                </>
+                    <MonthBars
+                      months={activeDetailHistory.months}
+                      selectedKeys={selectedChartKeys}
+                      onSelect={(key, e) => {
+                        const additive = e.metaKey || e.ctrlKey;
+                        if (additive) {
+                          const anchor =
+                            chartAnchorRef.current ||
+                            (period.mode === "month"
+                              ? period.month
+                              : period.mode === "range"
+                                ? period.from.slice(0, 7)
+                                : key);
+                          chartAnchorRef.current = anchor;
+                          const bounds = rangeFromMonths(anchor, key);
+                          setPeriod({ mode: "range", from: bounds.from, to: bounds.to });
+                          return;
+                        }
+                        chartAnchorRef.current = key;
+                        if (period.mode === "month" && period.month === key) {
+                          chartAnchorRef.current = null;
+                          setPeriod(defaultPeriod());
+                          return;
+                        }
+                        setPeriod({ mode: "month", month: key });
+                      }}
+                      budget={
+                        cat && !cat.excluded && monthlyBudget > 0
+                          ? monthlyBudget
+                          : undefined
+                      }
+                    />
+                    {activeDetailHistory.years.length > 0 ? (
+                      <div className="mt-6 overflow-hidden rounded-xl border border-border">
+                        <div className="grid grid-cols-3 gap-2 border-b border-border bg-muted/40 px-3 py-2 text-[0.6875rem] font-medium text-muted-foreground">
+                          <span />
+                          <span className="text-right">Spent / year</span>
+                          <span className="text-right">Avg monthly</span>
+                        </div>
+                        {activeDetailHistory.years.map((y) => (
+                          <div
+                            key={y.year}
+                            className="finn-table-row grid grid-cols-3 gap-2 border-b border-border/60 px-3 text-[0.8125rem] last:border-0"
+                          >
+                            <span className="font-medium">{y.year}</span>
+                            <span className="mono text-right tabular-nums">{money(y.spent)}</span>
+                            <span className="mono text-right tabular-nums text-muted-foreground">
+                              {money(y.avg)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <CategoryDetailHistorySkeleton />
+                )
               ) : null}
 
               <div className="mt-6">
                 <TransactionSideListToolbar
                   title={`Transactions · ${periodText}`}
                   countLabel={
-                    txQuery.trim()
-                      ? ` · ${filteredDetailTxs.length} match · ${detail.transactions.length} loaded`
-                      : typeof detail.transaction_count === "number"
-                        ? detail.transactions.length < detail.transaction_count
-                          ? ` · ${detail.transactions.length} of ${detail.transaction_count}`
-                          : ` · ${detail.transaction_count}`
-                        : ` · ${detail.transactions.length}`
+                    !activeDetailPeriod
+                      ? ""
+                      : txQuery.trim()
+                        ? ` · ${filteredDetailTxs.length} match · ${activeDetailPeriod.transactions.length} loaded`
+                        : typeof activeDetailPeriod.transaction_count === "number"
+                          ? activeDetailPeriod.transactions.length <
+                            activeDetailPeriod.transaction_count
+                            ? ` · ${activeDetailPeriod.transactions.length} of ${activeDetailPeriod.transaction_count}`
+                            : ` · ${activeDetailPeriod.transaction_count}`
+                          : ` · ${activeDetailPeriod.transactions.length}`
                   }
                   amountTotal={shownDetailTxTotal}
                   query={txQuery}
                   onQueryChange={setTxQuery}
                   openHref={openInTransactionsHref}
+                  openContext={selectedCat?.name}
                 />
-                <ul className="overflow-hidden rounded-xl border border-border">
-                  {filteredDetailTxs.map((t) => (
-                    <li key={t.id} className="last:[&>*]:border-b-0">
-                      <TransactionRow
-                        tx={t}
-                        layout={txRowLayout}
-                        active={t.id === selectedTxId}
-                        depth={0}
-                        accounts={accounts}
-                        categories={cats}
-                        tags={allTags}
-                        when={formatTxWhen(t, dateFormat)}
-                        onSelect={() => void loadTxDetail(t.id)}
-                        onSaveNotes={(notes) => saveRowNotes(t, notes)}
-                        onTagsChange={(next) => void setTagsForDetailTx(t, next)}
-                        onTagCreated={rememberTag}
-                        onCategoryPick={(cat) => void setCategoryForDetailTx(t, cat)}
-                        onCategoryCreated={rememberCategory}
-                        onSplit={
-                          t.parent_id != null
-                            ? undefined
-                            : () => void openSplitFromRow(t)
-                        }
-                        className="hover:bg-black/[0.015]"
-                      />
-                    </li>
-                  ))}
-                  {detail.transactions.length === 0 ? (
-                    <li className="px-3 py-8 text-center text-sm text-muted-foreground">
-                      No transactions in this category for the selected period.
-                    </li>
-                  ) : filteredDetailTxs.length === 0 ? (
-                    <li className="px-3 py-8 text-center text-sm text-muted-foreground">
-                      No transactions match “{txQuery.trim()}”.
-                      {detailTxHasMore ? " Try loading more." : ""}
-                    </li>
-                  ) : null}
-                </ul>
+                {!activeDetailPeriod && detailPeriodLoading ? (
+                  <CategoryDetailTransactionsSkeleton count={5} />
+                ) : (
+                  <ul className="overflow-hidden rounded-xl border border-border">
+                    {filteredDetailTxs.map((t) => (
+                      <li key={t.id} className="last:[&>*]:border-b-0">
+                        <TransactionRow
+                          tx={t}
+                          layout={txRowLayout}
+                          active={t.id === selectedTxId}
+                          depth={0}
+                          accounts={accounts}
+                          categories={cats}
+                          tags={allTags}
+                          when={formatTxWhen(t, dateFormat)}
+                          onSelect={() => void loadTxDetail(t.id)}
+                          onSaveNotes={(notes) => saveRowNotes(t, notes)}
+                          onTagsChange={(next) => void setTagsForDetailTx(t, next)}
+                          onTagCreated={rememberTag}
+                          onCategoryPick={(c) => void setCategoryForDetailTx(t, c)}
+                          onCategoryCreated={rememberCategory}
+                          onSplit={
+                            t.parent_id != null
+                              ? undefined
+                              : () => void openSplitFromRow(t)
+                          }
+                          className="hover:bg-black/[0.015]"
+                        />
+                      </li>
+                    ))}
+                    {activeDetailPeriod && activeDetailPeriod.transactions.length === 0 ? (
+                      <li className="px-3 py-8 text-center text-sm text-muted-foreground">
+                        No transactions in this category for the selected period.
+                      </li>
+                    ) : activeDetailPeriod && filteredDetailTxs.length === 0 ? (
+                      <li className="px-3 py-8 text-center text-sm text-muted-foreground">
+                        No transactions match “{txQuery.trim()}”.
+                        {detailTxHasMore ? " Try loading more." : ""}
+                      </li>
+                    ) : null}
+                  </ul>
+                )}
                 {detailTxHasMore ? (
                   <div className="mt-3 flex justify-center">
                     <Button
@@ -2330,8 +2934,11 @@ function CategoriesBody() {
                 />
                 <div className="absolute inset-y-3 left-5 right-0 z-30 flex min-h-0 overflow-hidden rounded-l-2xl border border-border bg-card shadow-[0_16px_48px_rgba(16,24,40,0.28)] md:left-8">
                   {txLoading && !txSelected ? (
-                    <div className="flex h-full flex-1 items-center justify-center p-6">
-                      <ShimmerText className="text-sm">Loading transaction…</ShimmerText>
+                    <div className="flex h-full flex-1 flex-col gap-3 p-5">
+                      <ShimmerBlock className="h-5 w-40 rounded" />
+                      <ShimmerBlock className="h-9 w-full rounded-lg" />
+                      <ShimmerBlock className="h-9 w-full rounded-lg" />
+                      <ShimmerBlock className="h-24 w-full rounded-lg" />
                     </div>
                   ) : txSelected && txDetail ? (
                     <TransactionDetailPanel
@@ -2366,7 +2973,8 @@ function CategoriesBody() {
               </>
             ) : null}
           </DetailPanelShell>
-        ) : null}
+          );
+        })() : null}
       </div>
 
       <RecurringFormDialog
@@ -2406,7 +3014,13 @@ function CategoriesBody() {
         onSave={saveSplit}
       />
 
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
+      <Dialog
+        open={editOpen}
+        onOpenChange={(next) => {
+          setEditOpen(next);
+          if (!next) setEditingCatId(null);
+        }}
+      >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Edit category</DialogTitle>
@@ -2524,9 +3138,9 @@ function CategoriesBody() {
               type="button"
               variant="ghost"
               className="text-bad hover:text-bad sm:mr-auto"
-              disabled={editBusy || !detail}
+              disabled={editBusy || editingCatId == null}
               onClick={() => {
-                if (detail) void remove(detail.category.id);
+                if (editingCatId != null) void remove(editingCatId);
               }}
             >
               Delete category
@@ -2550,9 +3164,11 @@ export default function CategoriesPage() {
   return (
     <Suspense
       fallback={
-        <ShimmerText as="p" className="p-6 text-sm">
-          Loading categories…
-        </ShimmerText>
+        <div className="mx-auto max-w-4xl space-y-4 p-6">
+          <ShimmerBlock className="h-8 w-44 rounded-lg" />
+          <ShimmerBlock className="h-28 w-full rounded-2xl" />
+          <CategoryListRowsSkeleton count={6} />
+        </div>
       }
     >
       <CategoriesBody />

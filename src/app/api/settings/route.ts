@@ -97,6 +97,7 @@ function loadPrefs() {
   const askChatProvider = parseAskChatProvider(getSetting("pref_ask_chat_provider", "builtin"));
   const dateFormat = parseDateFormat(getSetting("pref_date_format", ""));
   const txPageSize = parseTxPageSize(getSetting(TX_PAGE_SIZE_STORE, "200"));
+  const backTrackEnabled = getSetting("pref_back_track_enabled", "1") !== "0";
   return {
     txRowLayout,
     theme,
@@ -110,6 +111,7 @@ function loadPrefs() {
     askChatProvider,
     dateFormat,
     txPageSize,
+    backTrackEnabled,
   };
 }
 
@@ -176,9 +178,13 @@ function payload() {
   };
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const includeModels = req.nextUrl.searchParams.get("include_models") === "1";
   return withUnlockedDek(async () => {
     const base = payload();
+    if (!includeModels) {
+      return NextResponse.json(base);
+    }
     // Soft timeout so Settings still opens if the provider is slow/offline.
     const models = await listProviderModels(loadAiConfig(), { timeoutMs: 4_000 });
     return NextResponse.json({
@@ -246,6 +252,9 @@ export async function PUT(req: NextRequest) {
     }
     if (typeof body.prefs.rolloverEnabled === "boolean") {
       setSetting("pref_rollover_enabled", body.prefs.rolloverEnabled ? "1" : "0");
+    }
+    if (typeof body.prefs.backTrackEnabled === "boolean") {
+      setSetting("pref_back_track_enabled", body.prefs.backTrackEnabled ? "1" : "0");
     }
     if (body.prefs.fontSize !== undefined) {
       const n = Number(body.prefs.fontSize);
@@ -415,7 +424,7 @@ export async function PUT(req: NextRequest) {
         ...(startDate ? { startDate } : {}),
         ...(endDate ? { endDate } : {}),
       });
-      return NextResponse.json({ ok: true, sync: result, ...(await GET().then((r) => r.json())) });
+      return NextResponse.json({ ok: true, sync: result, ...payload() });
     } catch (e) {
       return NextResponse.json(
         { error: e instanceof Error ? e.message : String(e) },
@@ -424,6 +433,6 @@ export async function PUT(req: NextRequest) {
     }
   }
 
-  return GET();
+  return NextResponse.json(payload());
   });
 }

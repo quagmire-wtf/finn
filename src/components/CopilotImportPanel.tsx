@@ -255,7 +255,6 @@ export function CopilotImportPanel() {
       cancelled = true;
     };
     // Intentionally once on mount for the setup → Settings handoff.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const mapSkip = (key: string) => {

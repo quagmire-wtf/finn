@@ -85,13 +85,23 @@ function normalizeBootstrap(raw: Partial<BootstrapConfig> & { dbPath?: string })
   return null;
 }
 
+let cachedBootstrap: { mtimeMs: number; config: BootstrapConfig } | null = null;
+
 export function readBootstrap(): BootstrapConfig {
   try {
+    const stat = fs.statSync(BOOTSTRAP_PATH);
+    if (cachedBootstrap && cachedBootstrap.mtimeMs === stat.mtimeMs) {
+      return cachedBootstrap.config;
+    }
     const raw = fs.readFileSync(BOOTSTRAP_PATH, "utf8");
     const j = JSON.parse(raw) as Partial<BootstrapConfig> & { dbPath?: string };
     const normalized = normalizeBootstrap(j);
-    if (normalized) return normalized;
+    if (normalized) {
+      cachedBootstrap = { mtimeMs: stat.mtimeMs, config: normalized };
+      return normalized;
+    }
   } catch {
+    cachedBootstrap = null;
     /* missing or invalid */
   }
 
@@ -134,6 +144,11 @@ export function writeBootstrap(next: BootstrapConfig) {
     setupComplete: Boolean(next.setupComplete),
   };
   fs.writeFileSync(BOOTSTRAP_PATH, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  try {
+    cachedBootstrap = { mtimeMs: fs.statSync(BOOTSTRAP_PATH).mtimeMs, config: payload };
+  } catch {
+    cachedBootstrap = null;
+  }
   return payload;
 }
 

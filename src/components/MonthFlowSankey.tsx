@@ -32,6 +32,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { noteBackTrack } from "@/lib/back-track";
 import { money } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -41,23 +42,30 @@ export type FlowNode = {
   amount: number;
   categoryId?: number | null;
   color?: string | null;
+  /** Expense category marked excluded; splits the out side into Included / Excluded groups. */
+  excluded?: boolean;
 };
 
 type ExtraNode = {
   id: string;
   name: string;
   amount: number;
-  side: "in" | "hub" | "out";
+  /** `group` sits between the hub and expense leaves (Included / Excluded). */
+  side: "in" | "hub" | "group" | "out";
   /** Real category id (>0) when available for deep-links. */
   categoryId?: number | null;
   /** Category color for node / link paint. */
   color?: string | null;
+  /** Group nodes: every category id rolled into this node. */
+  categoryIds?: number[];
 };
 
 export type SankeyNodeTarget = {
   side: "in" | "out";
   name: string;
   categoryId: number | null;
+  /** Set for Included / Excluded group nodes (multi-category filter). */
+  categoryIds?: number[];
 };
 
 type ExtraLink = {
@@ -138,15 +146,47 @@ function sankeymaticNodeName(raw: string) {
 
 type SankeyFlowLink = { source: string; target: string; amount: number };
 
-/** Income → hub → expenses (same topology as the dashboard diagram). */
+type ExpenseGroup = {
+  key: "included" | "excluded";
+  name: string;
+  amount: number;
+  items: FlowNode[];
+};
+
+/** Included / Excluded buckets when any excluded expense is present; otherwise null (flat). */
+function expenseGroups(expenses: FlowNode[]): ExpenseGroup[] | null {
+  if (!expenses.some((e) => e.excluded)) return null;
+  const build = (key: ExpenseGroup["key"], name: string, items: FlowNode[]): ExpenseGroup => ({
+    key,
+    name,
+    amount: items.reduce((s, i) => s + i.amount, 0),
+    items,
+  });
+  return [
+    build("included", "Included", expenses.filter((e) => !e.excluded)),
+    build("excluded", "Excluded", expenses.filter((e) => e.excluded)),
+  ].filter((g) => g.items.length > 0);
+}
+
+/** Income → hub → [Included / Excluded →] expenses (same topology as the dashboard diagram). */
 function buildSankeyFlowLinks(income: FlowNode[], expenses: FlowNode[]): SankeyFlowLink[] {
   const hub = "Cash flow";
   const links: SankeyFlowLink[] = [];
   for (const item of income) {
     links.push({ source: item.name, target: hub, amount: item.amount });
   }
-  for (const item of expenses) {
-    links.push({ source: hub, target: item.name, amount: item.amount });
+  const groups = expenseGroups(expenses);
+  if (!groups) {
+    for (const item of expenses) {
+      links.push({ source: hub, target: item.name, amount: item.amount });
+    }
+    return links;
+  }
+  for (const g of groups) {
+    links.push({ source: hub, target: g.name, amount: g.amount });
+    for (const item of g.items) {
+      links.push({ source: g.name, target: item.name, amount: item.amount });
+    }
   }
   return links;
 }
@@ -282,17 +322,22 @@ function nodeSide(n: ChartNode): ExtraNode["side"] {
   return n.side || "hub";
 }
 
+function isLeafSide(side: ExtraNode["side"]) {
+  return side === "in" || side === "out";
+}
+
 function asChartNode(ref: ChartLink["source"] | ChartLink["target"]): ChartNode | null {
   if (ref == null || typeof ref === "number" || typeof ref === "string") return null;
   return ref as ChartNode;
 }
 
-/** Leaf node for a link (income/expense end), if any. */
+/** Navigable end of a link: income/expense leaf, else the group it feeds (hub → group). */
 function linkLeafNode(l: ChartLink): ChartNode | null {
   const source = asChartNode(l.source);
   const target = asChartNode(l.target);
-  if (source && nodeSide(source) !== "hub") return source;
-  if (target && nodeSide(target) !== "hub") return target;
+  if (source && isLeafSide(nodeSide(source))) return source;
+  if (target && isLeafSide(nodeSide(target))) return target;
+  if (target && nodeSide(target) === "group") return target;
   return null;
 }
 
@@ -306,6 +351,11 @@ function hrefForNode(
   nodeHref?: (node: SankeyNodeTarget) => string | null,
 ): string | null {
   const side = nodeSide(n);
+  if (side === "group") {
+    const ids = n.categoryIds || [];
+    if (!ids.length) return null;
+    return nodeHref?.({ side: "out", name: n.name, categoryId: null, categoryIds: ids }) || null;
+  }
   if (side !== "in" && side !== "out") return null;
   const catId = n.categoryId != null && n.categoryId > 0 ? n.categoryId : null;
   return (
@@ -328,6 +378,7 @@ export function MonthFlowSankey({
   inLabel = "In",
   outLabel = "Out",
   emptyHint = "Categorize income and expenses to see this period’s flow.",
+  backTrackContext,
 }: {
   income: FlowNode[];
   expenses: FlowNode[];
@@ -347,6 +398,8 @@ export function MonthFlowSankey({
   inLabel?: string;
   outLabel?: string;
   emptyHint?: string;
+  /** Back Track breadcrumb for node clicks (e.g. "Cash flow"). */
+  backTrackContext?: string;
 }) {
   const router = useRouter();
   const isLightbox = variant === "lightbox";
@@ -402,6 +455,9 @@ export function MonthFlowSankey({
       sideCount * MIN_NODE_SLOT + Math.max(0, sideCount - 1) * NODE_GAP,
     );
     const h = contentH + padY * 2;
+    const groups = expenseGroups(outNodes);
+    const outParent = (item: FlowNode) =>
+      groups ? `group-${item.excluded ? "excluded" : "included"}` : "hub";
 
     const nodes: ExtraNode[] = [
       ...inNodes.map((item, idx) => ({
@@ -423,6 +479,15 @@ export function MonthFlowSankey({
         amount: Math.max(inTotal, outTotal, 1),
         side: "hub" as const,
       },
+      ...(groups || []).map((g) => ({
+        id: `group-${g.key}`,
+        name: g.name,
+        amount: g.amount,
+        side: "group" as const,
+        categoryIds: g.items
+          .map((i) => Number(i.categoryId))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      })),
       ...outNodes.map((item, idx) => ({
         id: `out-${item.id}-${idx}`,
         name: item.name,
@@ -447,8 +512,16 @@ export function MonthFlowSankey({
         label: item.name,
         amount: item.amount,
       })),
-      ...outNodes.map((item, idx) => ({
+      ...(groups || []).map((g) => ({
         source: "hub",
+        target: `group-${g.key}`,
+        value: Math.max(g.amount, 0.01),
+        key: `l-group-${g.key}`,
+        label: g.name,
+        amount: g.amount,
+      })),
+      ...outNodes.map((item, idx) => ({
+        source: outParent(item),
         target: `out-${item.id}-${idx}`,
         value: Math.max(item.amount, 0.01),
         key: `l-out-${item.id}-${idx}`,
@@ -539,6 +612,7 @@ export function MonthFlowSankey({
     e.preventDefault();
     e.stopPropagation();
     if (isLightbox) onRequestClose?.();
+    noteBackTrack({ context: backTrackContext });
     router.push(href);
   };
 
@@ -802,7 +876,17 @@ export function MonthFlowSankey({
                   }}
                 >
                   {/* Wide hit target covering bar + label column. */}
-                  {href ? (
+                  {href && side === "group" ? (
+                    <rect
+                      x={(x0 + x1) / 2 - 72}
+                      y={y0 - 28}
+                      width={144}
+                      height={22}
+                      fill="transparent"
+                      pointerEvents="all"
+                      style={{ cursor: "pointer" }}
+                    />
+                  ) : href ? (
                     <rect
                       x={side === "in" ? x0 - labelGutter + 8 : x0}
                       y={Math.min(y0, midY - 14) - 2}
@@ -826,7 +910,9 @@ export function MonthFlowSankey({
                           ? "fill-[var(--good)]"
                           : side === "out"
                             ? "fill-foreground/55"
-                            : "fill-foreground/80"
+                            : side === "group" && n.id === "group-excluded"
+                              ? "fill-foreground/40"
+                              : "fill-foreground/80"
                     }
                     fill={n.color?.trim() || undefined}
                     style={{
@@ -847,6 +933,32 @@ export function MonthFlowSankey({
                     >
                       {n.name}
                     </text>
+                  ) : side === "group" ? (
+                    <>
+                      <title>
+                        {n.name} categories: {money(n.amount)}
+                        {href ? ": open in Transactions" : ""}
+                      </title>
+                      <text
+                        x={(x0 + x1) / 2}
+                        y={y0 - 10}
+                        textAnchor="middle"
+                        className="fill-foreground"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          pointerEvents: href ? "all" : "none",
+                          cursor: href ? "pointer" : undefined,
+                          textDecoration: active ? "underline" : "none",
+                          textUnderlineOffset: 3,
+                        }}
+                      >
+                        {n.name}{" "}
+                        <tspan className="fill-muted-foreground" style={{ fontWeight: 500 }}>
+                          {money(n.amount)}
+                        </tspan>
+                      </text>
+                    </>
                   ) : (
                     <>
                       <title>
@@ -1066,6 +1178,7 @@ export function MonthFlowSankey({
               inLabel={inLabel}
               outLabel={outLabel}
               emptyHint={emptyHint}
+              backTrackContext={backTrackContext}
               variant="lightbox"
               onRequestClose={() => setLightboxOpen(false)}
               className="min-h-0 flex-1"

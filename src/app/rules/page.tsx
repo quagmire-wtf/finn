@@ -218,8 +218,8 @@ export default function RulesPage() {
       const [r, c, t, a] = await Promise.all([
         fetch("/api/rules").then((x) => x.json()),
         fetch("/api/categories").then((x) => x.json()),
-        fetch("/api/tags").then((x) => x.json()),
-        fetch("/api/accounts").then((x) => x.json()),
+        fetch("/api/tags?light=1").then((x) => x.json()),
+        fetch("/api/accounts?light=1").then((x) => x.json()),
       ]);
       setRows(r.rules || []);
       setCats(c.categories || []);

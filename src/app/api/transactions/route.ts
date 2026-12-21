@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { rememberUserCategoryPick } from "@/lib/category-suggestion-cache";
 import { assertLedgerWritable, getDb, withTransaction, type Tx } from "@/lib/db";
-import { annotateTransactionsWithRecurring } from "@/lib/recurrings";
-import { annotateTransactionsWithPossibleDuplicate } from "@/lib/tx-dedupe";
+import {
+  annotateTransactionsWithRecurring,
+  loadActiveRecurringRules,
+} from "@/lib/recurrings";
+import {
+  annotateTransactionsWithPossibleDuplicate,
+  loadDuplicateHintSets,
+} from "@/lib/tx-dedupe";
 import {
   attachSplitChildren,
   isSplitChild,
@@ -65,28 +71,31 @@ function removeTags(txId: number, tagIds: number[]) {
 }
 
 function annotateTxTree(rows: Tx[]) {
+  if (!rows.length) return [];
   const withSplits = attachSplitChildren(rows);
   const allIds = [
     ...withSplits.map((r) => r.id),
     ...withSplits.flatMap((r) => (r.children || []).map((c) => c.id)),
   ];
   const tagRows = loadTagsForTxIds(allIds);
+  const rules = loadActiveRecurringRules();
+  const dupHints = loadDuplicateHintSets();
   const withTags = attachTags(withSplits, tagRows).map((r) => ({
     ...r,
     children: r.children?.length
       ? attachTags(r.children, tagRows)
       : r.children || [],
   }));
-  const withRecurring = annotateTransactionsWithRecurring(withTags).map((r) => ({
+  const withRecurring = annotateTransactionsWithRecurring(withTags, rules).map((r) => ({
     ...r,
     children: r.children?.length
-      ? annotateTransactionsWithRecurring(r.children)
+      ? annotateTransactionsWithRecurring(r.children, rules)
       : r.children || [],
   }));
-  return annotateTransactionsWithPossibleDuplicate(withRecurring).map((r) => ({
+  return annotateTransactionsWithPossibleDuplicate(withRecurring, dupHints).map((r) => ({
     ...r,
     children: r.children?.length
-      ? annotateTransactionsWithPossibleDuplicate(r.children)
+      ? annotateTransactionsWithPossibleDuplicate(r.children, dupHints)
       : r.children || [],
   }));
 }

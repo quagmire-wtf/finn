@@ -71,6 +71,7 @@ type FlowNode = {
   name: string;
   amount: number;
   categoryId?: number | null;
+  excluded?: boolean;
 };
 
 type FlowBar = {
@@ -791,6 +792,7 @@ export default function DashboardPage() {
                       income={flows.income}
                       expenses={flows.expenses}
                       totals={flows.totals}
+                      backTrackContext="Cash flow"
                       nodeHref={(node) => {
                         const bounds = periodBounds(flowPeriod);
                         const filters: TxFilter[] = [
@@ -807,7 +809,13 @@ export default function DashboardPage() {
                             values: [node.side === "out" ? "expense" : "income"],
                           },
                         ];
-                        if (node.categoryId != null && node.categoryId > 0) {
+                        if (node.categoryIds?.length) {
+                          filters.push({
+                            id: "sankey-cat",
+                            kind: "category",
+                            values: node.categoryIds.map(String),
+                          });
+                        } else if (node.categoryId != null && node.categoryId > 0) {
                           filters.push({
                             id: "sankey-cat",
                             kind: "category",

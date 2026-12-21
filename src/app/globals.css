@@ -306,6 +306,16 @@ html[data-table-density="comfortable"] {
     0 0 16px color-mix(in srgb, var(--bad) 20%, transparent);
 }
 
+.dark .finn-neon-bar-cyan {
+  box-shadow: 0 0 8px color-mix(in srgb, var(--neon-cyan) 45%, transparent),
+    0 0 16px color-mix(in srgb, var(--neon-cyan) 20%, transparent);
+}
+
+.dark .finn-neon-bar-magenta {
+  box-shadow: 0 0 8px color-mix(in srgb, var(--neon-magenta) 45%, transparent),
+    0 0 16px color-mix(in srgb, var(--neon-magenta) 20%, transparent);
+}
+
 .dark .finn-neon-track {
   box-shadow: 0 0 6px color-mix(in srgb, var(--good) 40%, transparent),
     0 0 14px color-mix(in srgb, var(--good) 18%, transparent);
@@ -413,6 +423,95 @@ body.finn-filter-resizing * {
   color: transparent;
   -webkit-text-fill-color: transparent;
   animation: finn-text-shimmer 1.4s ease-in-out infinite;
+}
+
+/* Sweeping skeleton shimmer for staged loads and list placeholders */
+@keyframes finn-shimmer-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.finn-shimmer {
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--muted) 86%, var(--border));
+}
+
+.finn-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--card) 68%, transparent) 45%,
+    color-mix(in srgb, var(--card) 85%, transparent) 50%,
+    color-mix(in srgb, var(--card) 68%, transparent) 55%,
+    transparent 100%
+  );
+  animation: finn-shimmer-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.dark .finn-shimmer {
+  background: color-mix(in srgb, var(--muted) 80%, var(--border));
+}
+
+.dark .finn-shimmer::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--foreground) 10%, transparent) 45%,
+    color-mix(in srgb, var(--foreground) 16%, transparent) 50%,
+    color-mix(in srgb, var(--foreground) 10%, transparent) 55%,
+    transparent 100%
+  );
+}
+
+/* Indeterminate top progress bar for background revalidation / period switches */
+@keyframes finn-bar-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.finn-shimmer-bar {
+  position: relative;
+  overflow: hidden;
+  height: 2px;
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+}
+
+.finn-shimmer-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--primary) 50%,
+    transparent 100%
+  );
+  animation: finn-bar-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .finn-shimmer::after,
+  .finn-shimmer-bar::after,
+  .finn-text-shimmer {
+    animation: none !important;
+  }
 }
 
 /* Setup wizard atmosphere */

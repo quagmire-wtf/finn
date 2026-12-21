@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import { ChatSessionProvider } from "@/components/ask/ChatSessionProvider";
 import { AskSidebarHostProvider } from "@/components/ask/AskSidebarHost";
+import { BackTrackTracker } from "@/components/BackTrack";
 import { SettingsSidebarHostProvider } from "@/components/SettingsSidebarHost";
 import { DesktopViewportNotice } from "@/components/DesktopViewportNotice";
 import { DuplicateScanBanner } from "@/components/DuplicateScanBanner";
@@ -32,6 +33,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <TooltipProvider>
               <Suspense fallback={null}>
                 <RouteProgress />
+              </Suspense>
+              <Suspense fallback={null}>
+                <BackTrackTracker />
               </Suspense>
               {/* Notice + desk share one viewport so chrome (e.g. Ask composer) stays on-screen. */}
               <div className="flex h-svh flex-col overflow-hidden">

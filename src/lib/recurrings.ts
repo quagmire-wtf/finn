@@ -78,12 +78,14 @@ export function annotateTransactionsWithRecurring<
   T extends { title: string; amount: number; account?: string },
 >(
   rows: T[],
+  preloadedRules?: ActiveRecurringRule[],
 ): (T & {
   recurring: boolean;
   recurring_id: number | null;
   recurring_name: string | null;
 })[] {
-  const rules = loadActiveRecurringRules();
+  if (!rows.length) return [];
+  const rules = preloadedRules ?? loadActiveRecurringRules();
   return rows.map((row) => {
     const match = findMatchingRecurring(row.title, row.amount, rules, row.account || "");
     return {

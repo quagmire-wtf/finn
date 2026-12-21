@@ -235,9 +235,9 @@ export default function RecurringsPage() {
     try {
       const [r, a, c, t, s] = await Promise.all([
         fetch("/api/recurrings").then((x) => x.json()),
-        fetch("/api/accounts").then((x) => x.json()),
+        fetch("/api/accounts?light=1").then((x) => x.json()),
         fetch("/api/categories").then((x) => x.json()),
-        fetch("/api/tags").then((x) => x.json()),
+        fetch("/api/tags?light=1").then((x) => x.json()),
         fetch("/api/settings").then((x) => x.json()).catch(() => ({})),
       ]);
       setRows(r.recurrings || []);
@@ -261,6 +261,9 @@ export default function RecurringsPage() {
 
   useEffect(() => {
     setView(readStoredView());
+    // Back Track returns here as /recurrings?id=N to reopen that detail.
+    const id = Number(new URLSearchParams(window.location.search).get("id"));
+    if (Number.isInteger(id) && id > 0) setSelectedId(id);
   }, []);
 
   useEffect(() => {
@@ -1072,6 +1075,8 @@ export default function RecurringsPage() {
                       query={txQuery}
                       onQueryChange={setTxQuery}
                       openHref={openInTransactionsHref}
+                      openContext={detail?.name}
+                      openReturnHref={selectedId != null ? `/recurrings?id=${selectedId}` : null}
                     />
                     <ul className="overflow-hidden rounded-xl border border-border">
                       {filteredHistory.map((t) => (

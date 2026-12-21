@@ -2,6 +2,12 @@ import { ledgerContext } from "@/lib/ai";
 import { getDb, type Account, type Category } from "@/lib/db";
 import { isMcpEnabled, mcpRequiresBearer, validateMcpBearer } from "@/lib/mcp-tokens";
 import { mcpSqlSchemaPayload, runMcpSql } from "@/lib/mcp-sql";
+import { loadProjectionPayload } from "@/lib/projections";
+import {
+  computeProjection,
+  DEFAULT_SCENARIO,
+  type ProjectionModel,
+} from "@/lib/projections-model";
 import { LEAF_TX_SQL } from "@/lib/tx-splits";
 
 export type McpToolDef = {
@@ -121,6 +127,42 @@ export const FINN_MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "finn_projections",
+    description: [
+      "Finn Projections forecast: trailing completed months plus 12 months starting with the current month, current what-if, planned one-offs, category outlook, and ending balances.",
+      "WHEN TO CALL: Questions about the Projections page, the next 12 months from now, cash-flow forecast, what-if sliders, planned one-offs, or projected net worth / liquid cash.",
+      "ARGUMENTS:",
+      "• model: hybrid | rolling | seasonal | budget. Defaults to the saved Projections model.",
+      "• include_excluded (boolean, default false).",
+      "• smooth_outliers (boolean). Defaults to the saved Projections setting.",
+      "• what_if: current (default, working what-if), baseline, or a saved what-if name.",
+      "RETURNS: JSON with ranges, summary totals, monthly timeline, top categories, balances, and the active what-if.",
+      "Do not invent forecast numbers; use this tool.",
+    ].join("\n"),
+    inputSchema: {
+      type: "object",
+      properties: {
+        model: {
+          type: "string",
+          description: "Forecast model: hybrid, rolling, seasonal, or budget.",
+        },
+        include_excluded: {
+          type: "boolean",
+          description: "Include excluded expense categories (default false).",
+        },
+        smooth_outliers: {
+          type: "boolean",
+          description: "Use trimmed-mean smoothing. Defaults to the saved setting.",
+        },
+        what_if: {
+          type: "string",
+          description: "current, baseline, or a saved what-if name.",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -282,6 +324,10 @@ export function callFinnMcpTool(name: string, args: Record<string, unknown> = {}
     };
   }
 
+  if (tool === "finn_projections") {
+    return mcpProjectionSnapshot(args);
+  }
+
   if (tool === "finn_list_categories") {
     const db = getDb();
     const rows = db
@@ -301,6 +347,102 @@ export function callFinnMcpTool(name: string, args: Record<string, unknown> = {}
   }
 
   throw new Error(`Unknown tool: ${tool}`);
+}
+
+function parseProjectionModel(raw: unknown, fallback: ProjectionModel): ProjectionModel {
+  const v = String(raw || "").trim().toLowerCase();
+  if (v === "hybrid" || v === "rolling" || v === "seasonal" || v === "budget") return v;
+  return fallback;
+}
+
+function mcpProjectionSnapshot(args: Record<string, unknown>) {
+  const includeExcluded = args.include_excluded === true;
+  const payload = loadProjectionPayload({ includeExcluded });
+  const model = parseProjectionModel(args.model, payload.savedPrefs.model);
+  const smoothOutliers =
+    args.smooth_outliers === true
+      ? true
+      : args.smooth_outliers === false
+        ? false
+        : payload.savedPrefs.smoothOutliers;
+
+  const whatIfRaw = String(args.what_if || "current").trim();
+  const whatIfKey = whatIfRaw.toLowerCase();
+  let whatIfName = "Current";
+  let scenario = payload.savedScenario;
+  if (whatIfKey === "baseline") {
+    whatIfName = "Baseline";
+    scenario = { ...DEFAULT_SCENARIO, oneOffs: [] };
+  } else if (whatIfKey && whatIfKey !== "current") {
+    const named = payload.savedScenarios.find(
+      (s) => s.name.toLowerCase() === whatIfKey || String(s.id) === whatIfRaw,
+    );
+    if (!named) throw new Error(`Unknown what-if: ${whatIfRaw}`);
+    whatIfName = named.name;
+    scenario = named.scenario;
+  } else if (payload.savedPrefs.activeSavedId) {
+    const named = payload.savedScenarios.find((s) => s.id === payload.savedPrefs.activeSavedId);
+    if (named) whatIfName = named.name;
+  }
+
+  const computed = computeProjection(payload, { model, smoothOutliers, scenario });
+  const topCategories = [...computed.categories]
+    .filter((c) => c.kind === "expense" && (!c.excluded || includeExcluded))
+    .sort((a, b) => b.projectedAnnual - a.projectedAnnual)
+    .slice(0, 8)
+    .map((c) => ({
+      name: c.name,
+      trailingTotal: c.trailingTotal,
+      projectedAnnual: c.projectedAnnual,
+      projectedMonthlyAvg: c.projectedMonthlyAvg,
+      monthlyBudget: c.monthlyBudget,
+    }));
+
+  return {
+    currency: "USD",
+    model,
+    smoothOutliers,
+    includeExcluded,
+    historyMonths: payload.historyMonths,
+    trailingMonths: payload.trailingMonths,
+    projectedMonths: payload.projectedMonths,
+    whatIf: {
+      name: whatIfName,
+      incomePct: scenario.incomePct,
+      incomeDeltaMonthly: scenario.incomeDeltaMonthly,
+      variableExpensePct: scenario.variableExpensePct,
+      investmentAnnualReturnPct: scenario.investmentAnnualReturnPct,
+      oneOffs: scenario.oneOffs.map((ev) => ({
+        label: ev.label,
+        month: ev.month,
+        kind: ev.kind,
+        amount: ev.amount,
+      })),
+    },
+    savedWhatIfs: payload.savedScenarios.map((s) => s.name),
+    balancesNow: payload.balances,
+    summary: computed.summary,
+    timeline: computed.timeline.map((m) => ({
+      month: m.month,
+      kind: m.kind,
+      income: m.income,
+      expenses: m.expenses,
+      net: m.net,
+      oneOffIncome: m.oneOffIncome,
+      oneOffExpenses: m.oneOffExpenses,
+      oneOffLabels: m.oneOffLabels,
+    })),
+    endingBalances: computed.balances
+      .filter((b) => b.isStart || b.month === payload.projectedMonths[payload.projectedMonths.length - 1])
+      .map((b) => ({
+        month: b.month,
+        netWorth: b.netWorth,
+        liquidCash: b.liquidCash,
+        baselineNetWorth: b.baselineNetWorth,
+        baselineLiquidCash: b.baselineLiquidCash,
+      })),
+    topExpenseCategories: topCategories,
+  };
 }
 
 function isLoopbackHostname(hostname: string) {
