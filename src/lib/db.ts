@@ -243,6 +243,8 @@ export function ensureLedgerSchema(db: DatabaseSync) {
       category_id INTEGER,
       account TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
+      feed_memo TEXT NOT NULL DEFAULT '',
+      asset_code TEXT NOT NULL DEFAULT '',
       external_id TEXT UNIQUE,
       created_at INTEGER NOT NULL,
       posted_at INTEGER
@@ -360,6 +362,12 @@ function ensureLedgerExtras(db: DatabaseSync) {
   if (!txCols.some((c) => c.name === "deleted_at")) {
     db.exec("ALTER TABLE transactions ADD COLUMN deleted_at INTEGER");
   }
+  if (!txCols.some((c) => c.name === "feed_memo")) {
+    db.exec("ALTER TABLE transactions ADD COLUMN feed_memo TEXT NOT NULL DEFAULT ''");
+  }
+  if (!txCols.some((c) => c.name === "asset_code")) {
+    db.exec("ALTER TABLE transactions ADD COLUMN asset_code TEXT NOT NULL DEFAULT ''");
+  }
   db.exec("CREATE INDEX IF NOT EXISTS tx_parent ON transactions(parent_id)");
   db.exec("CREATE INDEX IF NOT EXISTS tx_deleted_at ON transactions(deleted_at)");
   // Composite & partial indexes for fast period scans, category breakdowns, and LEAF_TX_SQL checks.
@@ -443,7 +451,15 @@ function ensureSettingsExtras(db: DatabaseSync) {
       balance REAL,
       account_type TEXT NOT NULL DEFAULT 'other',
       sort INTEGER NOT NULL DEFAULT 0,
-      color TEXT NOT NULL DEFAULT '#e8f0fe'
+      color TEXT NOT NULL DEFAULT '#e8f0fe',
+      statement_balance REAL,
+      statement_date TEXT,
+      payment_due_date TEXT,
+      minimum_payment REAL,
+      last_payment_amount REAL,
+      last_payment_date TEXT,
+      liability_overdue INTEGER NOT NULL DEFAULT 0,
+      liabilities_synced_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS accounts_sort ON accounts(sort);
 
@@ -553,6 +569,23 @@ function ensureSettingsExtras(db: DatabaseSync) {
     );
     CREATE INDEX IF NOT EXISTS holdings_account ON holdings(account_id);
 
+    CREATE TABLE IF NOT EXISTS account_provider_links (
+      id INTEGER PRIMARY KEY,
+      account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      item_id TEXT NOT NULL DEFAULT '',
+      institution_id TEXT NOT NULL DEFAULT '',
+      mask TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE (provider, provider_account_id)
+    );
+    CREATE INDEX IF NOT EXISTS account_provider_links_account
+      ON account_provider_links(account_id);
+    CREATE INDEX IF NOT EXISTS account_provider_links_item
+      ON account_provider_links(provider, item_id);
+
     CREATE TABLE IF NOT EXISTS projection_scenario (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       income_pct REAL NOT NULL DEFAULT 0,
@@ -636,6 +669,30 @@ function ensureSettingsExtras(db: DatabaseSync) {
   }
   if (!cols.some((c) => c.name === "sync_transactions")) {
     db.exec("ALTER TABLE accounts ADD COLUMN sync_transactions INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!cols.some((c) => c.name === "statement_balance")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN statement_balance REAL");
+  }
+  if (!cols.some((c) => c.name === "statement_date")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN statement_date TEXT");
+  }
+  if (!cols.some((c) => c.name === "payment_due_date")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN payment_due_date TEXT");
+  }
+  if (!cols.some((c) => c.name === "minimum_payment")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN minimum_payment REAL");
+  }
+  if (!cols.some((c) => c.name === "last_payment_amount")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN last_payment_amount REAL");
+  }
+  if (!cols.some((c) => c.name === "last_payment_date")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN last_payment_date TEXT");
+  }
+  if (!cols.some((c) => c.name === "liability_overdue")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN liability_overdue INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!cols.some((c) => c.name === "liabilities_synced_at")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN liabilities_synced_at INTEGER");
   }
   if (!cols.some((c) => c.name === "color")) {
     db.exec(
@@ -894,10 +951,18 @@ export type Account = {
   sort: number;
   /** Soft tag-style color for cards, pills, and pickers. */
   color: string;
-  /** Soft-hide: ignored by SimpleFIN sync; restorable. */
+  /** Soft-hide: ignored by feed sync; restorable. */
   archived: number;
-  /** When 0, SimpleFIN sync skips transaction pulls for this account. */
+  /** When 0, feed sync skips transaction pulls for this account. */
   sync_transactions: number;
+  statement_balance?: number | null;
+  statement_date?: string | null;
+  payment_due_date?: string | null;
+  minimum_payment?: number | null;
+  last_payment_amount?: number | null;
+  last_payment_date?: string | null;
+  liability_overdue?: number | null;
+  liabilities_synced_at?: number | null;
 };
 
 /** Investment position from SimpleFIN Bridge `holdings`. */
@@ -1012,6 +1077,22 @@ export function bridgeAccountIdFromExternalId(externalId: string | null | undefi
   return id || null;
 }
 
+/** Plaid account id from a stored `plaid:…` external_id (Plaid-only accounts). */
+export function plaidAccountIdFromExternalId(externalId: string | null | undefined): string | null {
+  const raw = String(externalId || "").trim();
+  if (!raw.startsWith("plaid:")) return null;
+  const id = raw.slice(6).trim();
+  return id || null;
+}
+
+export function isSimplefinExternalId(externalId: string | null | undefined) {
+  return Boolean(bridgeAccountIdFromExternalId(externalId));
+}
+
+export function isPlaidExternalId(externalId: string | null | undefined) {
+  return Boolean(plaidAccountIdFromExternalId(externalId));
+}
+
 /** True when SimpleFIN should pull transactions for this linked account. */
 export function isAccountSyncTransactionsEnabled(
   account: Pick<Account, "sync_transactions"> | null | undefined,
@@ -1049,10 +1130,122 @@ export function countLinkedSimplefinAccounts(db: DatabaseSync = getDb()) {
       .prepare(
         `SELECT COUNT(*) AS n FROM accounts
          WHERE COALESCE(archived, 0) = 0
-           AND external_id IS NOT NULL AND trim(external_id) != ''`,
+           AND external_id LIKE 'sf:%'`,
       )
       .get() as { n: number }
   ).n;
+}
+
+export type AccountProviderLink = {
+  id: number;
+  account_id: number;
+  provider: string;
+  provider_account_id: string;
+  item_id: string;
+  institution_id: string;
+  mask: string;
+  created_at: number;
+  updated_at: number;
+};
+
+export function listAccountProviderLinks(
+  provider = "plaid",
+  db: DatabaseSync = getDb(),
+): AccountProviderLink[] {
+  return db
+    .prepare("SELECT * FROM account_provider_links WHERE provider = ? ORDER BY id")
+    .all(provider) as AccountProviderLink[];
+}
+
+export function getAccountProviderLink(
+  provider: string,
+  providerAccountId: string,
+  db: DatabaseSync = getDb(),
+): AccountProviderLink | undefined {
+  return db
+    .prepare(
+      "SELECT * FROM account_provider_links WHERE provider = ? AND provider_account_id = ?",
+    )
+    .get(provider, providerAccountId) as AccountProviderLink | undefined;
+}
+
+export function listPlaidLinksForAccount(accountId: number, db: DatabaseSync = getDb()) {
+  return db
+    .prepare(
+      "SELECT * FROM account_provider_links WHERE provider = 'plaid' AND account_id = ?",
+    )
+    .all(accountId) as AccountProviderLink[];
+}
+
+export function accountHasPlaidLink(accountId: number, db: DatabaseSync = getDb()) {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS n FROM account_provider_links WHERE provider = 'plaid' AND account_id = ? LIMIT 1",
+      )
+      .get(accountId),
+  );
+}
+
+export function upsertAccountProviderLink(opts: {
+  accountId: number;
+  provider: string;
+  providerAccountId: string;
+  itemId?: string;
+  institutionId?: string;
+  mask?: string;
+}) {
+  const db = getDb();
+  const now = Date.now();
+  const existing = getAccountProviderLink(opts.provider, opts.providerAccountId, db);
+  if (existing) {
+    db.prepare(
+      `UPDATE account_provider_links SET
+         account_id = ?, item_id = ?, institution_id = ?, mask = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      opts.accountId,
+      String(opts.itemId || existing.item_id || ""),
+      String(opts.institutionId || existing.institution_id || ""),
+      String(opts.mask || existing.mask || ""),
+      now,
+      existing.id,
+    );
+    return getAccountProviderLink(opts.provider, opts.providerAccountId, db)!;
+  }
+  db.prepare(
+    `INSERT INTO account_provider_links (
+       account_id, provider, provider_account_id, item_id, institution_id, mask, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    opts.accountId,
+    opts.provider,
+    opts.providerAccountId,
+    String(opts.itemId || ""),
+    String(opts.institutionId || ""),
+    String(opts.mask || ""),
+    now,
+    now,
+  );
+  return getAccountProviderLink(opts.provider, opts.providerAccountId, db)!;
+}
+
+export function countAccountHoldings(accountId: number, db: DatabaseSync = getDb()) {
+  return (
+    db.prepare("SELECT COUNT(*) AS n FROM holdings WHERE account_id = ?").get(accountId) as {
+      n: number;
+    }
+  ).n;
+}
+
+export function isFeedLinkedAccount(
+  account: Pick<Account, "id" | "external_id"> | null | undefined,
+  db: DatabaseSync = getDb(),
+) {
+  if (!account) return false;
+  const ext = String(account.external_id || "").trim();
+  if (ext) return true;
+  return accountHasPlaidLink(account.id, db);
 }
 
 /** Next unused palette color, or cycle when the palette is exhausted. */
@@ -1253,6 +1446,10 @@ export function mergeAccounts(keeperId: number, donorId: number) {
   db.prepare("UPDATE ledger.transactions SET account = ? WHERE account = ?").run(keeper.name, donor.name);
   // Move Bridge holdings onto the surviving account before the donor row is deleted.
   db.prepare("UPDATE holdings SET account_id = ? WHERE account_id = ?").run(keeper.id, donor.id);
+  db.prepare("UPDATE account_provider_links SET account_id = ? WHERE account_id = ?").run(
+    keeper.id,
+    donor.id,
+  );
 
   const external_id = keeper.external_id || donor.external_id;
   const balance = donor.balance != null ? donor.balance : keeper.balance;
@@ -1282,7 +1479,15 @@ export function mergeAccounts(keeperId: number, donorId: number) {
        bank_domain = ?,
        provider_name = ?,
        account_type = ?,
-       sync_transactions = ?
+       sync_transactions = ?,
+       statement_balance = COALESCE(?, statement_balance),
+       statement_date = COALESCE(?, statement_date),
+       payment_due_date = COALESCE(?, payment_due_date),
+       minimum_payment = COALESCE(?, minimum_payment),
+       last_payment_amount = COALESCE(?, last_payment_amount),
+       last_payment_date = COALESCE(?, last_payment_date),
+       liability_overdue = CASE WHEN ? IS NOT NULL THEN ? ELSE liability_overdue END,
+       liabilities_synced_at = COALESCE(?, liabilities_synced_at)
      WHERE id = ?`,
   ).run(
     external_id,
@@ -1292,6 +1497,15 @@ export function mergeAccounts(keeperId: number, donorId: number) {
     provider_name,
     account_type,
     sync_transactions,
+    donor.statement_balance ?? null,
+    donor.statement_date ?? null,
+    donor.payment_due_date ?? null,
+    donor.minimum_payment ?? null,
+    donor.last_payment_amount ?? null,
+    donor.last_payment_date ?? null,
+    donor.liabilities_synced_at ?? null,
+    donor.liability_overdue ?? 0,
+    donor.liabilities_synced_at ?? null,
     keeper.id,
   );
 
@@ -1309,11 +1523,13 @@ export function dedupeSimplefinAliases() {
   // Ensure linked rows remember the Bridge name as the reset target.
   db.exec(
     `UPDATE accounts SET provider_name = name
-     WHERE external_id IS NOT NULL AND trim(external_id) != ''
+     WHERE external_id LIKE 'sf:%'
        AND trim(COALESCE(provider_name, '')) = ''`,
   );
   const rows = db.prepare("SELECT * FROM accounts ORDER BY id").all() as Account[];
-  const linked = rows.filter((a) => a.external_id && !isAccountArchived(a));
+  const linked = rows.filter(
+    (a) => isSimplefinExternalId(a.external_id) && !isAccountArchived(a),
+  );
   let merged = 0;
 
   for (const sf of linked) {
@@ -1582,6 +1798,10 @@ export type Tx = {
   category_id: number | null;
   account: string;
   notes: string;
+  /** SimpleFIN Bridge memo / extra text from the last feed sync. */
+  feed_memo?: string;
+  /** Holdings ticker or asset code when the feed provides one. */
+  asset_code?: string;
   external_id: string | null;
   created_at: number;
   /** Bank/SimpleFIN posted time as unix seconds, when known. */

@@ -1,5 +1,6 @@
 import { getDb } from "@/lib/db";
 import {
+  dropStaleDuplicateFindings,
   findDuplicateGroups,
   hydrateFindingsForAiBatch,
   invalidatePossibleDuplicateCache,
@@ -128,6 +129,7 @@ async function runJob() {
   try {
     const loose = findDuplicateGroups(10_000);
     reconcileLooseFindings(loose.groups);
+    dropStaleDuplicateFindings();
     publish({
       phase: aiEnabled ? "ai" : "done",
       looseGroups: loose.groupCount,

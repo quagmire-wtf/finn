@@ -11,7 +11,9 @@ import {
   PERIOD_SHORTCUTS,
   resolvePeriodShortcutAsync,
   setCachedAllPeriod,
+  daysInclusive,
   shiftMonth,
+  shiftRange,
   shiftYear,
   type Period,
   type PeriodShortcutId,
@@ -759,10 +761,15 @@ export function DateRangePeriodPicker({
   const { dateFormat } = useTheme();
   const [open, setOpen] = useState(false);
   const hasRange = DAY_RE.test(from) && DAY_RE.test(to);
-  const label = hasRange ? periodLabel({ mode: "range", from, to }, dateFormat) : placeholder
+  const label = hasRange ? periodLabel({ mode: "range", from, to }, dateFormat) : placeholder;
   const panelMonths = months ?? (inline ? 1 : 2);
   const panelFrom = hasRange ? from : maxDay;
   const panelTo = hasRange ? to : maxDay;
+  const rangeDays = hasRange ? Math.max(1, daysInclusive(from, to)) : 0;
+  const prevRange = hasRange ? shiftRange(from, to, -1) : null;
+  const nextRange = hasRange ? shiftRange(from, to, 1) : null;
+  const canGoNext = !!nextRange && nextRange.to <= maxDay;
+  const canStep = hasRange && !disabled && rangeDays > 0;
 
   if (inline) {
     return (
@@ -777,46 +784,70 @@ export function DateRangePeriodPicker({
   }
 
   return (
-    <Popover
-      open={disabled ? false : open}
-      onOpenChange={(next) => {
-        if (!disabled) setOpen(next);
-      }}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          className={cn(triggerClass(open), disabled && "pointer-events-none opacity-50")}
-          aria-label="Choose date range"
-          disabled={disabled}
-        >
-          <CalendarDays className="size-3.5 text-muted-foreground" />
-          <span
-            className={cn(
-              "max-w-[14rem] truncate text-left",
-              !hasRange && "text-muted-foreground",
-            )}
+    <div className="inline-flex items-center gap-0.5">
+      <button
+        type="button"
+        className={periodStepBtnClass()}
+        aria-label="Previous range"
+        disabled={!canStep}
+        onClick={() => {
+          if (prevRange) onChange(prevRange);
+        }}
+      >
+        <ChevronLeft className="size-3.5" />
+      </button>
+      <Popover
+        open={disabled ? false : open}
+        onOpenChange={(next) => {
+          if (!disabled) setOpen(next);
+        }}
+      >
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            className={cn(triggerClass(open), disabled && "pointer-events-none opacity-50")}
+            aria-label="Choose date range"
+            disabled={disabled}
           >
-            {label}
-          </span>
-          <ChevronDown className="size-3.5 text-muted-foreground" />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align={align} className="z-[120] w-auto p-3">
-        {/* Remount only when opening; never on from/to edits (that steals input focus). */}
-        {open ? (
-          <DateRangeCalendarPanel
-            key="open"
-            from={panelFrom}
-            to={panelTo}
-            onChange={onChange}
-            maxDay={maxDay}
-            months={panelMonths}
-            onComplete={() => setOpen(false)}
-          />
-        ) : null}
-      </PopoverContent>
-    </Popover>
+            <CalendarDays className="size-3.5 text-muted-foreground" />
+            <span
+              className={cn(
+                "max-w-[14rem] truncate text-left",
+                !hasRange && "text-muted-foreground",
+              )}
+            >
+              {label}
+            </span>
+            <ChevronDown className="size-3.5 text-muted-foreground" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align={align} className="z-[120] w-auto p-3">
+          {/* Remount only when opening; never on from/to edits (that steals input focus). */}
+          {open ? (
+            <DateRangeCalendarPanel
+              key="open"
+              from={panelFrom}
+              to={panelTo}
+              onChange={onChange}
+              maxDay={maxDay}
+              months={panelMonths}
+              onComplete={() => setOpen(false)}
+            />
+          ) : null}
+        </PopoverContent>
+      </Popover>
+      <button
+        type="button"
+        className={periodStepBtnClass()}
+        aria-label="Next range"
+        disabled={!canStep || !canGoNext}
+        onClick={() => {
+          if (nextRange && canGoNext) onChange(nextRange);
+        }}
+      >
+        <ChevronRight className="size-3.5" />
+      </button>
+    </div>
   );
 }
 

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   listProviderModels,
-  loadAiConfig,
+  loadAiConfigFor,
   testAiConnection,
   type AiConfig,
   type AiProvider,
@@ -28,7 +28,7 @@ function resolveDraftConfig(body: {
   apiKey?: unknown;
   model?: unknown;
 }): AiConfig {
-  const saved = loadAiConfig();
+  const saved = loadAiConfigFor(body.provider != null ? String(body.provider) : null);
   const providerRaw = String(body.provider ?? saved.provider).toLowerCase();
   const provider = (PROVIDERS.includes(providerRaw as AiProvider)
     ? providerRaw

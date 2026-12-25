@@ -4,6 +4,8 @@ import {
   getCronSecret,
   withRequestDekAsync,
 } from "@/lib/session-sync";
+import { syncPlaidBestEffort } from "@/lib/plaid";
+import { plaidEnabled } from "@/lib/plaid-flag";
 import { loadSimplefinAccessUrl, syncSimplefin } from "@/lib/simplefin";
 
 export const runtime = "nodejs";
@@ -21,10 +23,35 @@ export async function POST(req: NextRequest) {
   try {
     const dek = getBackgroundDek();
     const run = async () => {
-      if (!loadSimplefinAccessUrl()) {
-        return { skipped: true, reason: "not_connected" as const };
+      let simplefin: unknown = { skipped: true, reason: "not_connected" as const };
+      if (loadSimplefinAccessUrl()) {
+        simplefin = await syncSimplefin({ source: "cron" });
       }
-      return syncSimplefin({ source: "cron" });
+      let plaid: unknown = { skipped: true, reason: "disabled" };
+      if (plaidEnabled()) {
+        try {
+          plaid = await syncPlaidBestEffort();
+        } catch (e) {
+          plaid = {
+            skipped: true,
+            reason: "error",
+            errors: [e instanceof Error ? e.message : String(e)],
+          };
+        }
+      }
+      const pl = plaid as { skipped?: boolean; imported?: number; errors?: string[] };
+      if (!loadSimplefinAccessUrl()) {
+        if (pl.skipped) {
+          return { skipped: true, reason: "not_connected" as const, simplefin, plaid };
+        }
+        return {
+          skipped: false,
+          imported: Number(pl.imported) || 0,
+          simplefin,
+          plaid,
+        };
+      }
+      return { ...(typeof simplefin === "object" && simplefin ? simplefin : {}), simplefin, plaid };
     };
     const result = dek ? await withRequestDekAsync(dek, run) : await run();
     return NextResponse.json({ ok: true, sync: result });

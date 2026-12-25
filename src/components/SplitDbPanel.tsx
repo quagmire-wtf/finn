@@ -78,6 +78,8 @@ type SplitFilterPayload = {
   amountMax?: number;
   recurring?: Array<"yes" | "no">;
   duplicateStatuses?: Array<"pending" | "confirmed" | "none">;
+  sources?: Array<"plaid" | "simplefin" | "copilot">;
+  excludedModes?: Array<"hide" | "only">;
   tagIds?: number[];
 };
 
@@ -125,6 +127,13 @@ function toSplitFilters(
     (s): s is "pending" | "confirmed" | "none" =>
       s === "pending" || s === "confirmed" || s === "none",
   );
+  const sources = splitCsv(sp.get("source")).filter(
+    (s): s is "plaid" | "simplefin" | "copilot" =>
+      s === "plaid" || s === "simplefin" || s === "copilot",
+  );
+  const excludedModes = splitCsv(sp.get("excluded")).filter(
+    (s): s is "hide" | "only" => s === "hide" || s === "only",
+  );
   const tagIds = splitCsv(sp.get("tag_id"))
     .map(Number)
     .filter((n) => Number.isInteger(n));
@@ -143,6 +152,8 @@ function toSplitFilters(
     amountMax: amountMax != null && amountMax !== "" ? Number(amountMax) : undefined,
     recurring: recurring.length ? recurring : undefined,
     duplicateStatuses: duplicateStatuses.length ? duplicateStatuses : undefined,
+    sources: sources.length ? sources : undefined,
+    excludedModes: excludedModes.length ? excludedModes : undefined,
     tagIds: tagIds.length ? tagIds : undefined,
   };
 }

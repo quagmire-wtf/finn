@@ -587,6 +587,31 @@ export default function DashboardPage() {
                     <MonthSpendBars
                       days={spending?.days || []}
                       stroke={under ? GOOD : AMBER}
+                      barHref={(day) => {
+                        if (!day.date) return null;
+                        const filters: TxFilter[] = [
+                          {
+                            id: "spend-bar-direction",
+                            kind: "direction",
+                            values: ["debit"],
+                          },
+                          {
+                            id: "spend-bar-type",
+                            kind: "type",
+                            values: ["expense", "income"],
+                          },
+                          {
+                            id: "spend-bar-excluded",
+                            kind: "excluded",
+                            values: ["hide"],
+                          },
+                        ];
+                        const sp = periodToSearchParams(
+                          { mode: "range", from: day.date, to: day.date },
+                          txListShareParams(filters),
+                        );
+                        return `/transactions?${sp.toString()}`;
+                      }}
                     />
                   ) : (
                     <MonthSpendArea

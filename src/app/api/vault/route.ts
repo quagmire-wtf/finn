@@ -108,7 +108,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "begin-passkey") {
-      const options = await beginRegistration();
+      const options = await beginRegistration(req);
       const prfEvalFirst = registrationPrfEvalFirst();
       return NextResponse.json({
         options,
@@ -127,6 +127,7 @@ export async function POST(req: NextRequest) {
         prfFirst,
         prfEvalFirst,
         name,
+        req,
       );
       return NextResponse.json({ ok: true, ...result, ...vaultStatusPayload() });
     }

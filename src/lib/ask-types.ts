@@ -29,6 +29,8 @@ export type AskTurnStats = {
   input_tokens?: number | null;
   output_tokens?: number | null;
   tokens_per_second?: number | null;
+  /** USD billed by OpenRouter for this turn, summed across tool-loop requests. */
+  cost_usd?: number | null;
   provider_model?: string;
 };
 
@@ -202,7 +204,32 @@ export function formatAskStatsLine(stats?: AskTurnStats | null): string {
   if (stats.tokens_per_second != null && Number.isFinite(stats.tokens_per_second)) {
     bits.push(`${stats.tokens_per_second.toFixed(1)} tok/s`);
   }
+  if (stats.cost_usd != null && Number.isFinite(stats.cost_usd)) {
+    bits.push(formatUsdCost(stats.cost_usd));
+  }
   return bits.join(" · ");
+}
+
+export function formatUsdCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return "$0";
+  const digits = usd >= 1 ? 2 : usd >= 0.01 ? 4 : 6;
+  return `$${usd.toFixed(digits)}`;
+}
+
+/** Sum of per-turn OpenRouter costs across a chat; `rounds` counts turns that reported a cost. */
+export function sumAskChatCost(metas: (string | undefined | null)[]): {
+  total: number;
+  rounds: number;
+} {
+  let total = 0;
+  let rounds = 0;
+  for (const raw of metas) {
+    const cost = parseAskMessageMeta(raw).stats?.cost_usd;
+    if (cost == null || !Number.isFinite(cost)) continue;
+    total += cost;
+    rounds += 1;
+  }
+  return { total, rounds };
 }
 
 function formatDurationMs(ms: number) {

@@ -44,6 +44,7 @@ type TrashResult = {
 function sourceLabel(source: DuplicateTxMember["source"] | string) {
   if (source === "copilot") return "Copilot Money";
   if (source === "simplefin") return "SimpleFIN";
+  if (source === "plaid") return "Plaid";
   return "Other";
 }
 
@@ -51,6 +52,7 @@ function trashSource(externalId: string | null | undefined) {
   const id = String(externalId || "");
   if (id.includes("copilot:")) return "copilot";
   if (id.includes("sf:")) return "simplefin";
+  if (id.includes("plaid:")) return "plaid";
   return "other";
 }
 
@@ -334,9 +336,9 @@ function DuplicatesSection() {
         <p className="font-medium">Transaction duplicates</p>
         <p className="mt-1 text-sm text-muted-foreground">
           Pass 1 finds loose matches (same account/amount, similar titles, non-conflicting notes)
-          plus Copilot Money↔SimpleFIN pairs that share account/amount within ±1 day. Pass 2 optionally
+          plus Copilot Money, SimpleFIN, and Plaid pairs that share account/amount within ±1 day. Pass 2 optionally
           asks your local OpenAI-compatible model to confirm. Results are stored so AI is not
-          re-asked for unchanged groups. Suggests keeping the oldest id. Removals go to trash for 30
+          re-asked for unchanged groups. Suggests keeping SimpleFIN, then Copilot, then Plaid. Removals go to trash for 30
           days.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -989,6 +991,22 @@ function GroupRows({
               <div className="truncate font-medium" title={m.title}>
                 {m.title}
               </div>
+              {m.asset_code ? (
+                <div className="truncate text-[0.65rem] font-medium tracking-wide text-muted-foreground">
+                  {m.asset_code}
+                </div>
+              ) : m.feed_memo ? (
+                <div className="truncate text-[0.65rem] text-muted-foreground" title={m.feed_memo}>
+                  {m.feed_memo}
+                </div>
+              ) : m.external_id ? (
+                <div
+                  className="truncate font-mono text-[0.65rem] text-muted-foreground"
+                  title={m.external_id}
+                >
+                  {m.external_id.split(":").pop()}
+                </div>
+              ) : null}
               {m.isKeeper ? (
                 <span className="text-[0.65rem] font-medium tracking-wide text-muted-foreground uppercase">
                   Keep

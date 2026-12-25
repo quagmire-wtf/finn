@@ -173,8 +173,8 @@ FINN_AI_MODEL: your-model-id
 
 (`extra_hosts: host.docker.internal:host-gateway` is already set for Linux Engine.)
 
-**Passkeys:** compose defaults `FINN_RP_ID=localhost` and
-`FINN_ORIGIN=http://127.0.0.1:1688`. Change them if you open Finn under a different host or port.
+**Passkeys:** compose no longer pins `FINN_RP_ID` / `FINN_ORIGIN`. Finn follows the browser host.
+Set those env vars only if you want to lock passkeys to one URL.
 
 **Setup path picker:** in Docker you browse the *container* filesystem. Accept the default under `/var/data` so the ledger lands on the persistent volume.
 
@@ -203,8 +203,8 @@ Store the passphrase somewhere safe; it is how you unlock the desk if you do not
 
 Register a WebAuthn passkey with PRF support for unlock. You can skip and add one later in Settings → Security.
 
-For local use, defaults (`localhost` / <http://localhost:1688> or <http://127.0.0.1:1688>) are fine.
-If you change host or port, set `FINN_RP_ID` and `FINN_ORIGIN` to match.
+Finn follows the host in the address bar. Passkeys need `localhost`, `127.0.0.1`, or HTTPS.
+PIN and passphrase work on any host. Set `FINN_RP_ID` and `FINN_ORIGIN` only to pin one URL.
 
 ### Banks (optional)
 
@@ -216,6 +216,8 @@ Paste a **SimpleFIN setup token** (or skip):
 1. Finn claims the token once and stores the access URL in the vault.
 
 Without SimpleFIN you can still add **manual accounts**, enter transactions by hand, or use the Copilot Money import step below.
+
+Plaid is an optional backup after setup, in Settings → Banks. SimpleFIN remains the main connection. Set `FINN_PLAID=0` to turn Plaid off without affecting SimpleFIN.
 
 ### Import from Copilot Money (optional)
 
@@ -319,7 +321,7 @@ Vault lock only gates the desk UI; **MCP can still read the ledger while the UI 
 | Docker data “reset” after recreate | Avoid `docker compose down -v`; plain `down` keeps `finn-data` |
 | Want a clean Docker trial again | `docker compose down -v` then `docker compose up --build` |
 | Docker + LM Studio unreachable | Use `http://host.docker.internal:1234`, not `127.0.0.1` |
-| Sync empty / failing | Confirm SimpleFIN token was claimed; check Settings → Banks; SimpleFIN rate-limits aggressive polling |
+| Sync empty / failing | Confirm SimpleFIN token was claimed; check Settings → Banks; SimpleFIN rate-limits aggressive polling. Plaid backup errors should not block SimpleFIN; set `FINN_PLAID=0` to disable Plaid |
 | Ask / suggestions do nothing | Configure Settings → AI and confirm the model server is reachable from Finn’s network namespace |
 | MCP client cannot connect | Finn must be running; URL must be `http://127.0.0.1:1688/api/mcp`; check token settings |
 

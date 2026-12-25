@@ -55,6 +55,7 @@ import { DEFAULT_CATEGORY_SUGGEST_SYSTEM_PROMPT } from "@/lib/category-suggest-p
 import { DEFAULT_DUPLICATE_DETECT_SYSTEM_PROMPT } from "@/lib/duplicate-detect-prompts";
 import { publishAiSetupChanged } from "@/lib/ai-setup";
 import { useAutofocus } from "@/lib/use-autofocus";
+import { SettingsDetails } from "@/components/SettingsDetails";
 import { useSettingsSidebarHost } from "@/components/SettingsSidebarHost";
 import { PRODUCT_ABOUT, PRODUCT_BLURB, PRODUCT_GITHUB_URL, PRODUCT_NAME, PRODUCT_VERSION } from "@/lib/brand";
 import { todayIso } from "@/lib/format";
@@ -110,6 +111,7 @@ import {
   parseCronInterval,
   type CronInterval,
 } from "@/lib/simplefin-cron-prefs";
+import { openPlaidLink } from "@/lib/plaid-link";
 import { runSimplefinSync } from "@/lib/simplefin-sync";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -136,6 +138,35 @@ type SimplefinMeta = {
   cron?: SimplefinCronMeta;
   lastErrors?: { code?: string; msg?: string }[];
 };
+
+type PlaidPending = {
+  itemId: string;
+  institutionName: string;
+  accountId: string;
+  name: string;
+  officialName: string;
+  mask: string;
+  type: string;
+  suggestedAccountId: number | null;
+};
+
+type PlaidMeta = {
+  enabled?: boolean;
+  configured?: boolean;
+  clientId?: string;
+  hasSecret?: boolean;
+  env?: "sandbox" | "production";
+  items?: { itemId: string; institutionId: string; institutionName: string }[];
+  itemCount?: number;
+  itemsCreated?: number;
+  itemLimit?: number;
+  lastSync?: string;
+  lastError?: string;
+  pending?: PlaidPending[];
+  configPath?: string;
+};
+
+type FinnAccountOption = { id: number; name: string };
 
 type LogoDevMeta = {
   publishableKey: string;
@@ -513,7 +544,7 @@ const SETTINGS_INDEX: SettingEntry[] = [
     section: "banks",
     label: "Setup guides",
     hint: "How to connect SimpleFIN Bridge and Logo.dev",
-    keywords: ["setup", "guide", "how to", "instructions", "simplefin", "bridge", "logo.dev", "token", "help"],
+    keywords: ["setup", "guide", "how to", "instructions", "simplefin", "bridge", "plaid", "logo.dev", "token", "help"],
   },
   {
     id: "simplefin",
@@ -532,6 +563,13 @@ const SETTINGS_INDEX: SettingEntry[] = [
       "claim",
       "connect",
     ],
+  },
+  {
+    id: "plaid",
+    section: "banks",
+    label: "Plaid backup",
+    hint: "Optional backup feed beside SimpleFIN",
+    keywords: ["plaid", "backup", "link", "trial", "bank", "sync", "institution"],
   },
   {
     id: "auto-sync",
@@ -630,6 +668,52 @@ function SettingsBlock({
       className={cn(className, focused && "rounded-xl ring-2 ring-primary/50 ring-offset-2 ring-offset-background")}
     >
       {children}
+    </div>
+  );
+}
+
+function FeedStatusPill({ label, tone }: { label: string; tone: "good" | "muted" | "bad" }) {
+  return (
+    <span
+      className={cn(
+        "rounded-full px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide",
+        tone === "good" && "bg-good/15 text-good",
+        tone === "muted" && "bg-muted text-muted-foreground",
+        tone === "bad" && "bg-bad/10 text-bad"
+      )}
+    >
+      {label}
+    </span>
+  );
+}
+
+function PlaidTrialMeter({ used, limit }: { used: number; limit: number }) {
+  const total = Math.max(1, Math.floor(limit) || 10);
+  const filled = Math.min(total, Math.max(0, Math.floor(used) || 0));
+  return (
+    <div
+      className="mt-2 flex items-center justify-between gap-3"
+      aria-label={`Trial connections used: ${filled} of ${total}`}
+    >
+      <span className="text-xs text-muted-foreground">Trial used</span>
+      <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1" aria-hidden>
+          {Array.from({ length: total }, (_, i) => (
+            <span
+              key={i}
+              className={cn(
+                "size-2 rounded-full",
+                i < filled
+                  ? "bg-[color-mix(in_srgb,var(--neon-cyan)_82%,var(--foreground))]"
+                  : "border border-[color-mix(in_srgb,var(--neon-cyan)_45%,var(--border))] bg-transparent"
+              )}
+            />
+          ))}
+        </div>
+        <span className="text-xs font-medium tabular-nums text-foreground">
+          {filled}/{total}
+        </span>
+      </div>
     </div>
   );
 }
@@ -753,6 +837,12 @@ export function SettingsScreen() {
     cronInterval: DEFAULT_CRON_INTERVAL,
   });
   const [cronNow, setCronNow] = useState(() => Date.now());
+  const [plaid, setPlaid] = useState<PlaidMeta>({ enabled: false });
+  const [plaidClientId, setPlaidClientId] = useState("");
+  const [plaidSecret, setPlaidSecret] = useState("");
+  const [plaidEnv, setPlaidEnv] = useState<"sandbox" | "production">("production");
+  const [plaidAccounts, setPlaidAccounts] = useState<FinnAccountOption[]>([]);
+  const [plaidMapDraft, setPlaidMapDraft] = useState<Record<string, string>>({});
   const [setupToken, setSetupToken] = useState("");
   const [accessUrl, setAccessUrl] = useState("");
   const [syncFrom, setSyncFrom] = useState("");
@@ -850,6 +940,7 @@ export function SettingsScreen() {
   const applyPayload = useCallback(
     (data: {
       simplefin?: SimplefinMeta;
+      plaid?: PlaidMeta;
       logoDev?: LogoDevMeta;
       prefs?: Prefs;
       storage?: StorageMeta;
@@ -866,6 +957,16 @@ export function SettingsScreen() {
       };
     }) => {
       if (data.simplefin) setSimplefin(data.simplefin);
+      if (data.plaid) {
+        setPlaid(data.plaid);
+        if (data.plaid.clientId) setPlaidClientId(data.plaid.clientId);
+        if (data.plaid.env === "sandbox" || data.plaid.env === "production") setPlaidEnv(data.plaid.env);
+        const draft: Record<string, string> = {};
+        for (const row of data.plaid.pending || []) {
+          draft[row.accountId] = row.suggestedAccountId ? String(row.suggestedAccountId) : "new";
+        }
+        if (Object.keys(draft).length) setPlaidMapDraft((prev) => ({ ...draft, ...prev }));
+      }
       if (data.logoDev) {
         setLogoDevKey(
           data.logoDev.publishableKey && data.logoDev.publishableKey !== "••••••••" ? data.logoDev.publishableKey : ""
@@ -1039,6 +1140,7 @@ export function SettingsScreen() {
         .then((r) => r.json())
         .then((data) => {
           if (data?.simplefin) setSimplefin(data.simplefin);
+          if (data?.plaid) setPlaid(data.plaid);
         })
         .catch(() => {});
     }, 30_000);
@@ -1047,6 +1149,21 @@ export function SettingsScreen() {
       window.clearInterval(refresh);
     };
   }, [section]);
+
+  useEffect(() => {
+    if (section !== "banks" || !plaid.enabled) return;
+    void fetch("/api/accounts?light=1")
+      .then((r) => r.json())
+      .then((data) => {
+        const rows = Array.isArray(data.accounts) ? data.accounts : [];
+        setPlaidAccounts(
+          rows
+            .filter((a: { archived?: number }) => Number(a.archived) !== 1)
+            .map((a: { id: number; name: string }) => ({ id: a.id, name: a.name })),
+        );
+      })
+      .catch(() => {});
+  }, [section, plaid.enabled, plaid.pending]);
 
   const cronMsLeft = useMemo(() => {
     const at = simplefin.cron?.nextRunAt;
@@ -1595,6 +1712,107 @@ export function SettingsScreen() {
     }
   };
 
+  const savePlaidKeys = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await fetch("/api/plaid", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: plaidClientId,
+          secret: plaidSecret,
+          env: plaidEnv,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not save Plaid keys.");
+      if (data.plaid) setPlaid(data.plaid);
+      setPlaidSecret("");
+      flash("Plaid keys saved.");
+    } catch (err) {
+      fail(String((err as Error).message || err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const connectPlaid = async (itemId?: string) => {
+    setBusy(true);
+    try {
+      const tokenRes = await fetch("/api/plaid/link-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(itemId ? { itemId } : {}),
+      });
+      const tokenData = await tokenRes.json();
+      if (!tokenRes.ok) throw new Error(tokenData.error || "Could not start Plaid Link.");
+      const publicToken = await openPlaidLink(String(tokenData.linkToken || ""));
+      if (!publicToken) return;
+      const exRes = await fetch("/api/plaid/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ publicToken }),
+      });
+      const exData = await exRes.json();
+      if (!exRes.ok) throw new Error(exData.error || "Could not finish Plaid Link.");
+      if (exData.plaid) setPlaid(exData.plaid);
+      const draft: Record<string, string> = {};
+      for (const row of (exData.pending || exData.plaid?.pending || []) as PlaidPending[]) {
+        draft[row.accountId] = row.suggestedAccountId ? String(row.suggestedAccountId) : "new";
+      }
+      setPlaidMapDraft(draft);
+      flash("Plaid connected. Map accounts next.");
+    } catch (err) {
+      fail(String((err as Error).message || err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const savePlaidMaps = async () => {
+    const pending = plaid.pending || [];
+    if (!pending.length) return;
+    setBusy(true);
+    try {
+      const maps = pending.map((row) => {
+        const choice = plaidMapDraft[row.accountId] || "new";
+        if (choice === "new") return { accountId: row.accountId, createNew: true };
+        return { accountId: row.accountId, finnAccountId: Number(choice) };
+      });
+      const res = await fetch("/api/plaid/map", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maps, sync: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not map Plaid accounts.");
+      if (data.plaid) setPlaid(data.plaid);
+      const imported = Number(data.sync?.imported) || 0;
+      flash(imported ? `Mapped accounts and imported ${imported} Plaid transactions.` : "Plaid accounts mapped.");
+    } catch (err) {
+      fail(String((err as Error).message || err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const syncPlaidNow = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/plaid/sync", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Plaid sync failed.");
+      if (data.plaid) setPlaid(data.plaid);
+      const imported = Number(data.sync?.imported) || 0;
+      flash(imported ? `Plaid backup imported ${imported} transactions.` : "Plaid backup sync finished.");
+    } catch (err) {
+      fail(String((err as Error).message || err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const cronInterval = parseCronInterval(simplefin.cronInterval ?? simplefin.cron?.interval ?? DEFAULT_CRON_INTERVAL);
   const cronMinute = Number.isFinite(Number(simplefin.cronMinute))
     ? Math.min(59, Math.max(0, Math.floor(Number(simplefin.cronMinute))))
@@ -1644,16 +1862,18 @@ export function SettingsScreen() {
 
   const searchQuery = normalizeSearch(search);
   const settingsIndex = useMemo(() => {
-    if (!quorumAvailable) return SETTINGS_INDEX;
-    return SETTINGS_INDEX.map((entry) => {
-      if (entry.id !== "mcp-connect") return entry;
-      return {
-        ...entry,
-        hint: "Connect Quorum, Cursor, or other MCP clients",
-        keywords: [...entry.keywords, "quorum"],
-      };
-    });
-  }, [quorumAvailable]);
+    const base = !quorumAvailable
+      ? SETTINGS_INDEX
+      : SETTINGS_INDEX.map((entry) => {
+          if (entry.id !== "mcp-connect") return entry;
+          return {
+            ...entry,
+            hint: "Connect Quorum, Cursor, or other MCP clients",
+            keywords: [...entry.keywords, "quorum"],
+          };
+        });
+    return plaid.enabled ? base : base.filter((entry) => entry.id !== "plaid");
+  }, [quorumAvailable, plaid.enabled]);
   const searchHits = useMemo(
     () => (searchQuery ? settingsIndex.filter((e) => settingMatches(e, searchQuery)) : []),
     [searchQuery, settingsIndex]
@@ -1941,9 +2161,10 @@ export function SettingsScreen() {
                   focused={isFocused("theme") || isFocused("table-density") || isFocused("text-size")}
                   className="rounded-xl border border-border"
                 >
-                  <details
+                  <SettingsDetails
+                    id="look-feel"
                     className="group open:pb-0"
-                    open={isFocused("theme") || isFocused("table-density") || isFocused("text-size") || undefined}
+                    forceOpen={isFocused("theme") || isFocused("table-density") || isFocused("text-size")}
                   >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
@@ -2043,7 +2264,7 @@ export function SettingsScreen() {
                         </div>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock
@@ -2053,13 +2274,13 @@ export function SettingsScreen() {
                   }
                   className="rounded-xl border border-border"
                 >
-                  <details
+                  <SettingsDetails
+                    id="ask-chat"
                     className="group open:pb-0"
-                    open={
+                    forceOpen={
                       isFocused("ask-chat-provider") ||
                       isFocused("chat-bubble-width") ||
-                      isFocused("chat-progress") ||
-                      undefined
+                      isFocused("chat-progress")
                     }
                   >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
@@ -2177,7 +2398,7 @@ export function SettingsScreen() {
                         </div>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock
@@ -2190,14 +2411,14 @@ export function SettingsScreen() {
                   }
                   className="rounded-xl border border-border"
                 >
-                  <details
+                  <SettingsDetails
+                    id="format-lists"
                     className="group open:pb-0"
-                    open={
+                    forceOpen={
                       isFocused("date-format") ||
                       isFocused("tx-row-layout") ||
                       isFocused("tx-page-size") ||
-                      isFocused("back-track") ||
-                      undefined
+                      isFocused("back-track")
                     }
                   >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
@@ -2397,7 +2618,7 @@ export function SettingsScreen() {
                         </p>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
               </div>
             )}
@@ -2409,7 +2630,7 @@ export function SettingsScreen() {
                   focused={isFocused("ai-connection")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0" open>
+                  <SettingsDetails id="ai-connection" className="group open:pb-0" forceOpen={isFocused("ai-connection")}>
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -2481,7 +2702,7 @@ export function SettingsScreen() {
                         {aiConnMsg ? <p className="text-xs text-muted-foreground">{aiConnMsg}</p> : null}
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock
@@ -2489,7 +2710,11 @@ export function SettingsScreen() {
                   focused={isFocused("category-suggest-prompt")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0">
+                  <SettingsDetails
+                    id="category-suggest-prompt"
+                    className="group open:pb-0"
+                    forceOpen={isFocused("category-suggest-prompt")}
+                  >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -2525,7 +2750,7 @@ export function SettingsScreen() {
                         </Button>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock
@@ -2533,7 +2758,11 @@ export function SettingsScreen() {
                   focused={isFocused("duplicate-detect-prompt")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0">
+                  <SettingsDetails
+                    id="duplicate-detect-prompt"
+                    className="group open:pb-0"
+                    forceOpen={isFocused("duplicate-detect-prompt")}
+                  >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -2568,7 +2797,7 @@ export function SettingsScreen() {
                         </Button>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
               </div>
             )}
@@ -2582,13 +2811,13 @@ export function SettingsScreen() {
                   }
                   className="rounded-xl border border-border"
                 >
-                  <details
+                  <SettingsDetails
+                    id="budgets"
                     className="group open:pb-0"
-                    open={
+                    forceOpen={
                       isFocused("budgeting-enabled") ||
                       isFocused("rollover-enabled") ||
-                      isFocused("excluded-color") ||
-                      undefined
+                      isFocused("excluded-color")
                     }
                   >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
@@ -2642,7 +2871,7 @@ export function SettingsScreen() {
                         </div>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
               </div>
             )}
@@ -2654,9 +2883,10 @@ export function SettingsScreen() {
                   focused={isFocused("auto-lock") || isFocused("lock-now")}
                   className="rounded-xl border border-border"
                 >
-                  <details
+                  <SettingsDetails
+                    id="lock"
                     className="group open:pb-0"
-                    open={isFocused("auto-lock") || isFocused("lock-now") || undefined}
+                    forceOpen={isFocused("auto-lock") || isFocused("lock-now")}
                   >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
@@ -2703,11 +2933,11 @@ export function SettingsScreen() {
                         </Button>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock id="pin" focused={isFocused("pin")} className="rounded-xl border border-border">
-                  <details className="group open:pb-0" open={isFocused("pin") || undefined}>
+                  <SettingsDetails id="pin" className="group open:pb-0" forceOpen={isFocused("pin")}>
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -2819,7 +3049,7 @@ export function SettingsScreen() {
                         </form>
                       ) : null}
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock
@@ -2827,7 +3057,7 @@ export function SettingsScreen() {
                   focused={isFocused("passphrase")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0" open={isFocused("passphrase") || undefined}>
+                  <SettingsDetails id="passphrase" className="group open:pb-0" forceOpen={isFocused("passphrase")}>
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -2926,11 +3156,11 @@ export function SettingsScreen() {
                         </form>
                       ) : null}
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock id="passkey" focused={isFocused("passkey")} className="rounded-xl border border-border">
-                  <details className="group open:pb-0" open={isFocused("passkey") || undefined}>
+                  <SettingsDetails id="passkey" className="group open:pb-0" forceOpen={isFocused("passkey")}>
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -3033,7 +3263,7 @@ export function SettingsScreen() {
                         </ul>
                       ) : null}
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
               </div>
             )}
@@ -3064,7 +3294,7 @@ export function SettingsScreen() {
                     focused={isFocused("database")}
                     className="rounded-xl border border-border"
                   >
-                    <details className="group open:pb-0" open={isFocused("database") || undefined}>
+                    <SettingsDetails id="database" className="group open:pb-0" forceOpen={isFocused("database")}>
                       <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
@@ -3150,7 +3380,7 @@ export function SettingsScreen() {
                           </div>
                         ) : null}
                       </div>
-                    </details>
+                    </SettingsDetails>
                   </SettingsBlock>
 
                   <SettingsBlock
@@ -3158,7 +3388,7 @@ export function SettingsScreen() {
                     focused={isFocused("split-db")}
                     className="rounded-xl border border-border"
                   >
-                    <details className="group open:pb-0" open={isFocused("split-db") || undefined}>
+                    <SettingsDetails id="split-db" className="group open:pb-0" forceOpen={isFocused("split-db")}>
                       <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
@@ -3209,7 +3439,7 @@ export function SettingsScreen() {
                           />
                         )}
                       </div>
-                    </details>
+                    </SettingsDetails>
                   </SettingsBlock>
 
                   <SettingsBlock
@@ -3217,7 +3447,7 @@ export function SettingsScreen() {
                     focused={isFocused("archives")}
                     className="rounded-xl border border-border"
                   >
-                    <details className="group open:pb-0" open={isFocused("archives") || undefined}>
+                    <SettingsDetails id="archives" className="group open:pb-0" forceOpen={isFocused("archives")}>
                       <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
@@ -3311,7 +3541,7 @@ export function SettingsScreen() {
                           </ul>
                         )}
                       </div>
-                    </details>
+                    </SettingsDetails>
                   </SettingsBlock>
 
                   <div className="divide-y divide-border rounded-xl border border-border">
@@ -3415,7 +3645,11 @@ export function SettingsScreen() {
                   focused={isFocused("banks-setup-guides")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0">
+                  <SettingsDetails
+                    id="banks-setup-guides"
+                    className="group open:pb-0"
+                    forceOpen={isFocused("banks-setup-guides")}
+                  >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -3560,91 +3794,141 @@ export function SettingsScreen() {
                         </p>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
-                <div className="rounded-xl border border-border">
-                  <details className="group open:pb-0" open>
+                <SettingsBlock
+                  id="banks-connection"
+                  focused={false}
+                  className="rounded-xl border border-border"
+                >
+                  <SettingsDetails
+                    id="banks-connection"
+                    className="group open:pb-0"
+                    forceOpen={isFocused("simplefin") || isFocused("plaid") || isFocused("auto-sync")}
+                  >
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <h4 className="text-sm font-semibold">Connection &amp; sync</h4>
                           <p className="mt-1 text-sm text-muted-foreground">
-                            SimpleFIN status, manual sync, schedule, and Logo.dev publishable key.
+                            SimpleFIN as the primary feed, with optional Plaid backup.
                           </p>
                         </div>
                         <ChevronRight className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
                       </div>
                     </summary>
-                    <div className="space-y-6 border-t border-border p-4">
-                      <SettingsBlock id="simplefin" focused={isFocused("simplefin")} className="space-y-4">
-                        <h5 className="text-sm font-semibold">SimpleFIN</h5>
-                        <div className="rounded-lg border border-border bg-muted/30 px-3 py-2.5">
-                          <p className="text-sm">
-                            {simplefin.connected
-                              ? `Connected · last sync ${formatLastSync(simplefin.lastSync, dateFormat)}`
-                              : "Not connected"}
-                          </p>
-                          {simplefin.connected ? (
-                            <p className="mt-1 text-xs text-muted-foreground">
-                              Bridge requests (24h): {Number(simplefin.requests24h) || 0}/24
-                            </p>
-                          ) : null}
+                    <div className={cn("grid gap-4 border-t border-border p-4", plaid.enabled && "xl:grid-cols-2")}>
+                    <SettingsBlock
+                      id="simplefin"
+                      focused={isFocused("simplefin") || isFocused("auto-sync")}
+                      className="flex h-full flex-col gap-3 rounded-xl border border-primary/30 bg-primary/[0.07] p-4"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h5 className="text-sm font-semibold">SimpleFIN</h5>
+                            <FeedStatusPill
+                              label={
+                                (simplefin.lastErrors || []).length
+                                  ? "Issues"
+                                  : simplefin.connected
+                                    ? "Connected"
+                                    : "Off"
+                              }
+                              tone={
+                                (simplefin.lastErrors || []).length
+                                  ? "bad"
+                                  : simplefin.connected
+                                    ? "good"
+                                    : "muted"
+                              }
+                            />
+                          </div>
+                          <p className="mt-1 text-xs text-muted-foreground">Primary bank feed from Bridge.</p>
                         </div>
+                        <Button
+                          type="button"
+                          className="h-8 shrink-0"
+                          disabled={busy || !simplefin.connected}
+                          onClick={() => void sync()}
+                        >
+                          Sync now
+                        </Button>
+                      </div>
 
-                        {(simplefin.lastErrors || []).length > 0 ? (
-                          <ul className="space-y-1 rounded-lg border border-bad/30 bg-bad/5 px-3 py-2 text-xs text-bad">
-                            {(simplefin.lastErrors || []).slice(0, 5).map((e, i) => (
-                              <li key={`${e.code || "err"}-${i}`}>{e.msg || e.code || "Bridge error"}</li>
-                            ))}
-                          </ul>
+                      <div className="rounded-lg border border-primary/20 bg-background/70 px-3 py-2.5">
+                        <p className="text-sm">
+                          {simplefin.connected
+                            ? `Last sync ${formatLastSync(simplefin.lastSync, dateFormat)}`
+                            : "Not connected"}
+                        </p>
+                        {simplefin.connected ? (
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Bridge requests (24h): {Number(simplefin.requests24h) || 0}/24
+                          </p>
                         ) : null}
+                      </div>
 
-                        {!simplefin.connected && (
-                          <>
-                            <form onSubmit={claimSimplefin} className="grid gap-3 sm:grid-cols-[1fr_auto]">
-                              <Field label="Setup token">
-                                <PasswordInput
-                                  className="h-10"
-                                  value={setupToken}
-                                  onChange={(e) => setSetupToken(e.target.value)}
-                                  placeholder="Base64 setup token"
-                                  autoComplete="off"
-                                />
-                              </Field>
-                              <div className="flex items-end">
-                                <Button type="submit" className="h-10" disabled={busy || !setupToken.trim()}>
-                                  Claim
-                                </Button>
-                              </div>
-                            </form>
-                            <form onSubmit={saveAccessUrl} className="grid gap-3 sm:grid-cols-[1fr_auto]">
-                              <Field label="Or access URL">
-                                <PasswordInput
-                                  className="h-10"
-                                  value={accessUrl}
-                                  onChange={(e) => setAccessUrl(e.target.value)}
-                                  placeholder="https://user:pass@…"
-                                />
-                              </Field>
-                              <div className="flex items-end">
-                                <Button
-                                  type="submit"
-                                  variant="outline"
-                                  className="h-10"
-                                  disabled={busy || !accessUrl.trim()}
-                                >
-                                  Save URL
-                                </Button>
-                              </div>
-                            </form>
-                          </>
-                        )}
+                      {(simplefin.lastErrors || []).length > 0 ? (
+                        <ul className="space-y-1 rounded-lg border border-bad/30 bg-bad/5 px-3 py-2 text-xs leading-snug break-words text-bad">
+                          {(simplefin.lastErrors || []).slice(0, 5).map((e, i) => (
+                            <li key={`${e.code || "err"}-${i}`}>{e.msg || e.code || "Bridge error"}</li>
+                          ))}
+                        </ul>
+                      ) : null}
 
-                        <div className="space-y-2">
+                      {!simplefin.connected && (
+                        <>
+                          <form onSubmit={claimSimplefin} className="grid gap-3 sm:grid-cols-[1fr_auto]">
+                            <Field label="Setup token">
+                              <PasswordInput
+                                className="h-10"
+                                value={setupToken}
+                                onChange={(e) => setSetupToken(e.target.value)}
+                                placeholder="Base64 setup token"
+                                autoComplete="off"
+                              />
+                            </Field>
+                            <div className="flex items-end">
+                              <Button type="submit" className="h-10" disabled={busy || !setupToken.trim()}>
+                                Claim
+                              </Button>
+                            </div>
+                          </form>
+                          <form onSubmit={saveAccessUrl} className="grid gap-3 sm:grid-cols-[1fr_auto]">
+                            <Field label="Or access URL">
+                              <PasswordInput
+                                className="h-10"
+                                value={accessUrl}
+                                onChange={(e) => setAccessUrl(e.target.value)}
+                                placeholder="https://user:pass@…"
+                              />
+                            </Field>
+                            <div className="flex items-end">
+                              <Button
+                                type="submit"
+                                variant="outline"
+                                className="h-10"
+                                disabled={busy || !accessUrl.trim()}
+                              >
+                                Save URL
+                              </Button>
+                            </div>
+                          </form>
+                        </>
+                      )}
+
+                      <SettingsDetails id="simplefin-custom-range" className="group">
+                        <summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground marker:content-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+                          <span className="inline-flex items-center gap-1">
+                            Custom date range
+                            <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+                          </span>
+                        </summary>
+                        <div className="mt-2 space-y-2">
                           <p className="text-xs text-muted-foreground">
-                            Optional range for Sync now (inclusive). Clear for the usual recent window. Long ranges are
-                            fetched in ≤44-day chunks.
+                            Leave empty for the usual recent window. Long ranges fetch in 44-day chunks.
                           </p>
                           <div className="flex flex-wrap items-center gap-2">
                             <DateRangePeriodPicker
@@ -3671,32 +3955,29 @@ export function SettingsScreen() {
                             >
                               Clear
                             </Button>
-                            <Button
-                              type="button"
-                              className="h-8"
-                              disabled={busy || !simplefin.connected}
-                              onClick={() => void sync()}
-                            >
-                              Sync now
-                            </Button>
                           </div>
                         </div>
-                        <p className="text-xs text-muted-foreground">{simplefin.configPath}</p>
-                      </SettingsBlock>
+                      </SettingsDetails>
 
-                      <SettingsBlock
-                        id="auto-sync"
-                        focused={isFocused("auto-sync")}
-                        className="space-y-3 border-t border-border pt-6"
+                      <div
+                        id="settings-auto-sync"
+                        data-settings-id="auto-sync"
+                        className="mt-auto space-y-3 border-t border-primary/20 pt-3"
                       >
-                        <div>
-                          <h5 className="text-sm font-semibold">Auto-sync</h5>
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            Scheduled SimpleFIN sync while this Finn process is running (including when locked). Prefer
-                            longer intervals to stay under Bridge’s daily request limit.
-                          </p>
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <h5 className="text-sm font-semibold">Auto-sync</h5>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              SimpleFIN schedule while Finn is open, including when locked. Plaid backup, when
+                              connected, runs after SimpleFIN and cannot block it.
+                            </p>
+                          </div>
+                          <FeedStatusPill
+                            label={simplefin.cron?.armed ? "Armed" : "Not armed"}
+                            tone={simplefin.cron?.armed ? "good" : "bad"}
+                          />
                         </div>
-                        <div className="grid gap-3 sm:grid-cols-[12rem_10rem_1fr]">
+                        <div className="grid gap-3 sm:grid-cols-2">
                           <Field label="Frequency">
                             <SimpleSelect
                               value={cronInterval}
@@ -3721,82 +4002,250 @@ export function SettingsScreen() {
                                 contentClassName="z-[120] max-h-64"
                               />
                             </Field>
-                          ) : (
-                            <div className="hidden sm:block" aria-hidden />
-                          )}
-                          <div className="grid gap-1 self-end pb-1 text-sm">
-                            <p>
-                              <span className="text-muted-foreground">Status · </span>
-                              {simplefin.cron?.armed ? (
-                                <span className="text-good">Armed</span>
-                              ) : (
-                                <span className="text-bad">Not armed: restart Finn</span>
-                              )}
-                            </p>
-                            <p>
-                              <span className="text-muted-foreground">Next · </span>
-                              {simplefin.cron?.armed ? (
-                                <>
-                                  {formatCountdown(cronMsLeft)}
-                                  <span className="text-muted-foreground">
-                                    {" "}
-                                    ({formatCronTime(simplefin.cron?.nextRunAt, dateFormat)})
+                          ) : null}
+                        </div>
+                        <div className="grid gap-1 text-sm">
+                          <p>
+                            <span className="text-muted-foreground">Next · </span>
+                            {simplefin.cron?.armed ? (
+                              <>
+                                {formatCountdown(cronMsLeft)}
+                                <span className="text-muted-foreground">
+                                  {" "}
+                                  ({formatCronTime(simplefin.cron?.nextRunAt, dateFormat)})
+                                </span>
+                              </>
+                            ) : (
+                              "Restart Finn"
+                            )}
+                          </p>
+                          <p>
+                            <span className="text-muted-foreground">Last run · </span>
+                            {simplefin.cron?.lastRunAt ? (
+                              <>
+                                {formatCronTime(simplefin.cron.lastRunAt, dateFormat)}
+                                {simplefin.cron.lastDetail ? (
+                                  <span
+                                    className={cn(
+                                      "ml-1",
+                                      simplefin.cron.lastOk === false ? "text-bad" : "text-muted-foreground"
+                                    )}
+                                  >
+                                    : {simplefin.cron.lastDetail}
                                   </span>
-                                </>
-                              ) : (
-                                "-"
-                              )}
-                            </p>
-                            <p>
-                              <span className="text-muted-foreground">Last run · </span>
-                              {simplefin.cron?.lastRunAt ? (
-                                <>
-                                  {formatCronTime(simplefin.cron.lastRunAt, dateFormat)}
-                                  {simplefin.cron.lastDetail ? (
-                                    <span
-                                      className={cn(
-                                        "ml-1",
-                                        simplefin.cron.lastOk === false ? "text-bad" : "text-muted-foreground"
-                                      )}
-                                    >
-                                      : {simplefin.cron.lastDetail}
-                                    </span>
-                                  ) : null}
-                                </>
-                              ) : (
-                                "Not yet"
-                              )}
+                                ) : null}
+                              </>
+                            ) : (
+                              "Not yet"
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                    </SettingsBlock>
+
+                    {plaid.enabled ? (
+                      <SettingsBlock
+                        id="plaid"
+                        focused={isFocused("plaid")}
+                        className="flex h-full flex-col gap-3 rounded-xl border border-[color-mix(in_srgb,var(--neon-cyan)_40%,var(--border))] bg-[color-mix(in_srgb,var(--neon-cyan)_9%,var(--card))] p-4"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h5 className="text-sm font-semibold">Plaid</h5>
+                              <FeedStatusPill label="Backup" tone="muted" />
+                              <FeedStatusPill
+                                label={
+                                  plaid.lastError
+                                    ? "Error"
+                                    : !plaid.configured
+                                      ? "Keys needed"
+                                      : (plaid.itemCount || 0) > 0
+                                        ? "Connected"
+                                        : "Ready"
+                                }
+                                tone={
+                                  plaid.lastError
+                                    ? "bad"
+                                    : (plaid.itemCount || 0) > 0
+                                      ? "good"
+                                      : "muted"
+                                }
+                              />
+                            </div>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              Gap-fill beside SimpleFIN. Trial allows {Number(plaid.itemLimit) || 10} connections.
                             </p>
                           </div>
+                          <Button
+                            type="button"
+                            className="h-8 shrink-0"
+                            disabled={busy || !(plaid.itemCount || 0)}
+                            onClick={() => void syncPlaidNow()}
+                          >
+                            Sync Plaid
+                          </Button>
                         </div>
-                      </SettingsBlock>
 
-                      <SettingsBlock
-                        id="bank-logos"
-                        focused={isFocused("bank-logos")}
-                        className="space-y-3 border-t border-border pt-6"
-                      >
-                        <h5 className="text-sm font-semibold">Bank logos</h5>
-                        <form onSubmit={saveLogoDev} className="grid gap-3 sm:grid-cols-[1fr_auto]">
-                          <Field label="Logo.dev publishable key">
-                            <PasswordInput
-                              className="h-10"
-                              value={logoDevKey}
-                              onChange={(e) => setLogoDevKey(e.target.value)}
-                              placeholder="pk_…"
-                              autoComplete="off"
-                            />
-                          </Field>
-                          <div className="flex items-end">
-                            <Button type="submit" variant="outline" className="h-10" disabled={busy}>
-                              Save
+                        <div className="rounded-lg border border-[color-mix(in_srgb,var(--neon-cyan)_28%,var(--border))] bg-background/70 px-3 py-2.5">
+                          <p className="text-sm">
+                            {plaid.configured
+                              ? `${plaid.itemCount || 0} connected · last sync ${formatLastSync(plaid.lastSync || "", dateFormat)}`
+                              : "Keys not saved"}
+                          </p>
+                          <PlaidTrialMeter
+                            used={Number(plaid.itemsCreated) || 0}
+                            limit={Number(plaid.itemLimit) || 10}
+                          />
+                        </div>
+
+                        {plaid.lastError ? (
+                          <p className="rounded-lg border border-bad/30 bg-bad/5 px-3 py-2 text-xs text-bad">
+                            {plaid.lastError}
+                          </p>
+                        ) : null}
+
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            className="h-8"
+                            disabled={busy || !plaid.configured}
+                            onClick={() => void connectPlaid()}
+                          >
+                            Connect institution
+                          </Button>
+                        </div>
+
+                        {(plaid.items || []).length ? (
+                          <ul className="divide-y divide-border rounded-lg border border-border">
+                            {(plaid.items || []).map((item) => (
+                              <li
+                                key={item.itemId}
+                                className="flex items-center justify-between gap-2 px-3 py-1.5 text-sm"
+                              >
+                                <span className="min-w-0 truncate">{item.institutionName || item.itemId}</span>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  className="h-7"
+                                  disabled={busy}
+                                  onClick={() => void connectPlaid(item.itemId)}
+                                >
+                                  Update
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+
+                        {(plaid.pending || []).length ? (
+                          <div className="space-y-3 rounded-lg border border-border p-3">
+                            <p className="text-sm font-medium">Map Plaid accounts</p>
+                            {(plaid.pending || []).map((row) => (
+                              <div key={row.accountId} className="grid gap-1">
+                                <p className="text-xs text-muted-foreground">
+                                  {row.institutionName}: {row.name}
+                                  {row.mask ? ` (${row.mask})` : ""}
+                                </p>
+                                <SimpleSelect
+                                  value={plaidMapDraft[row.accountId] || "new"}
+                                  onValueChange={(v) =>
+                                    setPlaidMapDraft((prev) => ({ ...prev, [row.accountId]: v }))
+                                  }
+                                  options={[
+                                    { value: "new", label: "Create new Finn account" },
+                                    ...plaidAccounts.map((a) => ({
+                                      value: String(a.id),
+                                      label: a.name,
+                                    })),
+                                  ]}
+                                />
+                              </div>
+                            ))}
+                            <Button type="button" className="h-8" disabled={busy} onClick={() => void savePlaidMaps()}>
+                              Save mapping and sync
                             </Button>
                           </div>
-                        </form>
+                        ) : null}
+
+                        <SettingsDetails
+                          id="plaid-api-keys"
+                          className="group"
+                          forceOpen={isFocused("plaid")}
+                        >
+                          <summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground marker:content-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+                            <span className="inline-flex items-center gap-1">
+                              API keys
+                              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+                            </span>
+                          </summary>
+                          <form onSubmit={savePlaidKeys} className="mt-3 grid gap-3">
+                            <Field label="Client ID">
+                              <Input
+                                className="h-10"
+                                value={plaidClientId}
+                                onChange={(e) => setPlaidClientId(e.target.value)}
+                                autoComplete="off"
+                              />
+                            </Field>
+                            <Field label="Secret">
+                              <PasswordInput
+                                className="h-10"
+                                value={plaidSecret}
+                                onChange={(e) => setPlaidSecret(e.target.value)}
+                                placeholder={plaid.hasSecret ? "Saved secret" : "Plaid secret"}
+                                autoComplete="off"
+                              />
+                            </Field>
+                            <Field label="Environment">
+                              <SimpleSelect
+                                value={plaidEnv}
+                                onValueChange={(v) => setPlaidEnv(v === "sandbox" ? "sandbox" : "production")}
+                                options={[
+                                  { value: "production", label: "Production / Trial" },
+                                  { value: "sandbox", label: "Sandbox" },
+                                ]}
+                              />
+                            </Field>
+                            <div>
+                              <Button type="submit" className="h-8" disabled={busy || !plaidClientId.trim()}>
+                                Save keys
+                              </Button>
+                            </div>
+                          </form>
+                        </SettingsDetails>
                       </SettingsBlock>
+                    ) : null}
                     </div>
-                  </details>
-                </div>
+                  </SettingsDetails>
+                </SettingsBlock>
+
+                <SettingsBlock
+                  id="bank-logos"
+                  focused={isFocused("bank-logos")}
+                  className="space-y-3 rounded-xl border border-border p-4"
+                >
+                  <div>
+                    <h5 className="text-sm font-semibold">Bank logos</h5>
+                    <p className="mt-1 text-xs text-muted-foreground">Logo.dev publishable key for institution icons.</p>
+                  </div>
+                  <form onSubmit={saveLogoDev} className="grid gap-3 sm:grid-cols-[1fr_auto]">
+                    <Field label="Logo.dev publishable key">
+                      <PasswordInput
+                        className="h-10"
+                        value={logoDevKey}
+                        onChange={(e) => setLogoDevKey(e.target.value)}
+                        placeholder="pk_…"
+                        autoComplete="off"
+                      />
+                    </Field>
+                    <div className="flex items-end">
+                      <Button type="submit" variant="outline" className="h-10" disabled={busy}>
+                        Save
+                      </Button>
+                    </div>
+                  </form>
+                </SettingsBlock>
               </div>
             )}
 
@@ -3807,7 +4256,7 @@ export function SettingsScreen() {
                   focused={isFocused("mcp-connect")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0" open={isFocused("mcp-connect") || undefined}>
+                  <SettingsDetails id="mcp-connect" className="group open:pb-0" forceOpen={isFocused("mcp-connect")}>
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -3914,7 +4363,7 @@ export function SettingsScreen() {
                         </div>
                       </div>
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
 
                 <SettingsBlock
@@ -3922,7 +4371,7 @@ export function SettingsScreen() {
                   focused={isFocused("mcp-tokens")}
                   className="rounded-xl border border-border"
                 >
-                  <details className="group open:pb-0" open={isFocused("mcp-tokens") || undefined}>
+                  <SettingsDetails id="mcp-tokens" className="group open:pb-0" forceOpen={isFocused("mcp-tokens")}>
                     <summary className="cursor-pointer list-none px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -4063,7 +4512,7 @@ export function SettingsScreen() {
                         </p>
                       )}
                     </div>
-                  </details>
+                  </SettingsDetails>
                 </SettingsBlock>
               </div>
             )}

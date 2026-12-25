@@ -48,7 +48,10 @@ test("rejects PRAGMA", () => {
 test("schema payload exposes field definitions for every allowed table", () => {
   const schema = mcpSqlSchemaPayload();
   assert.ok(schema.tables.transactions.fields.some((f) => f.name === "amount"));
+  assert.ok(schema.tables.transactions.fields.some((f) => f.name === "asset_code"));
   assert.ok(schema.tables.categories.fields.some((f) => f.name === "excluded"));
+  assert.ok(schema.tables.accounts.fields.some((f) => f.name === "payment_due_date"));
+  assert.ok(schema.tables.account_provider_links.fields.some((f) => f.name === "provider_account_id"));
   assert.ok(Array.isArray(schema.relationships) && schema.relationships.length > 0);
   assert.equal(typeof schema.common_expressions.spent, "string");
   assert.equal(typeof schema.leaf_rows.filter, "string");

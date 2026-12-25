@@ -65,10 +65,16 @@ type AccountRow = {
   sort: number;
   color?: string | null;
   archived?: number;
-  /** 1 = SimpleFIN pulls txs; 0 = skip on sync. */
+  /** 1 = feed pulls txs; 0 = skip on sync. */
   sync_transactions?: number;
+  feed?: "simplefin" | "plaid" | "both" | "manual";
   tx_count: number;
   tx_sum: number;
+  statement_balance?: number | null;
+  statement_date?: string | null;
+  payment_due_date?: string | null;
+  minimum_payment?: number | null;
+  liability_overdue?: number | null;
 };
 
 function isSyncTransactionsEnabled(account: Pick<AccountRow, "sync_transactions">) {
@@ -88,6 +94,16 @@ function accountAmountLabel(account: AccountRow) {
   if (account.balance != null) return money(account.balance);
   if (account.tx_count > 0) return money(account.tx_sum);
   return "-";
+}
+
+function creditCardBillLabel(account: AccountRow) {
+  if (account.account_type !== "credit_card") return "";
+  const bits: string[] = [];
+  if (account.payment_due_date) bits.push(`Due ${account.payment_due_date}`);
+  if (account.statement_balance != null) bits.push(`Statement ${money(account.statement_balance)}`);
+  if (account.minimum_payment != null) bits.push(`Min ${money(account.minimum_payment)}`);
+  if (Number(account.liability_overdue) === 1) bits.push("Overdue");
+  return bits.join(" · ");
 }
 
 function isArchivedRow(a: AccountRow) {
@@ -110,6 +126,7 @@ function accountMatchesQuery(a: AccountRow, raw: string) {
     connectionOf(a),
     ACCOUNT_TYPE_LABELS[type],
     isManualAccount(a) ? "manual asset" : "",
+    a.feed === "plaid" || a.feed === "both" ? "plaid" : "",
     a.external_id ? "simplefin" : "",
   ]
     .join(" ")
@@ -152,12 +169,26 @@ function asType(v: string | undefined): AccountType {
 }
 
 /** Institution / connection label for grouping and display. */
+function feedLabel(a: AccountRow): string {
+  if (a.feed === "both") return "SimpleFIN + Plaid";
+  if (a.feed === "plaid" || String(a.external_id || "").startsWith("plaid:")) return "Plaid";
+  if (a.feed === "simplefin" || String(a.external_id || "").startsWith("sf:") || a.external_id) {
+    return "SimpleFIN";
+  }
+  return "";
+}
+
 function connectionOf(a: AccountRow): string {
   const bank = (a.bank_name || "").trim();
   // Legacy syncs stored the account name as bank_name; treat that as unknown until refresh.
   if (bank && bank !== a.name) return bank;
-  if (a.external_id) return "SimpleFIN";
+  const feed = feedLabel(a);
+  if (feed) return feed;
   return "Manual";
+}
+
+function isFeedAccount(a: AccountRow) {
+  return Boolean(feedLabel(a));
 }
 
 function AccountCard({
@@ -207,7 +238,7 @@ function AccountCard({
 }) {
   const archived = isArchivedRow(account);
   const manual = isManualAccount(account);
-  const simplefin = Boolean(account.external_id);
+  const simplefin = isFeedAccount(account);
   const syncOn = isSyncTransactionsEnabled(account);
   const draftBalNum = Number(draftBalance);
   const dirty =
@@ -370,9 +401,9 @@ function AccountCard({
                   {account.tx_count} tx{account.tx_count === 1 ? "" : "s"}
                 </Link>
               </Button>
-              {account.external_id ? (
+              {feedLabel(account) ? (
                 <span className="text-xs" style={{ color: surface.mutedColor }}>
-                  SimpleFIN
+                  {feedLabel(account)}
                 </span>
               ) : null}
             </div>
@@ -424,6 +455,11 @@ function AccountCard({
           >
             {accountAmountLabel(account)}
           </p>
+          {creditCardBillLabel(account) ? (
+            <p className="mt-1 text-xs" style={{ color: surface.mutedColor }}>
+              {creditCardBillLabel(account)}
+            </p>
+          ) : null}
           <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4 text-foreground">
             <div className="flex flex-wrap items-center gap-2">
               <Button asChild type="button" size="sm" variant="outline" className="text-foreground">
@@ -437,9 +473,9 @@ function AccountCard({
                   {account.tx_count} tx{account.tx_count === 1 ? "" : "s"}
                 </Link>
               </Button>
-              {account.external_id ? (
+              {feedLabel(account) ? (
                 <span className="text-xs" style={{ color: surface.mutedColor }}>
-                  SimpleFIN
+                  {feedLabel(account)}
                 </span>
               ) : null}
             </div>
@@ -872,7 +908,7 @@ function AccountsBody() {
       return;
     }
     toast(
-      enabled ? "SimpleFIN will sync transactions for this account." : "Transaction sync paused for this account.",
+      enabled ? "Finn will sync transactions for this account." : "Transaction sync paused for this account.",
       { tone: "good" },
     );
   };
@@ -880,7 +916,7 @@ function AccountsBody() {
   const archiveAccount = async (id: number) => {
     if (
       !window.confirm(
-        "Archive this account? It will leave net worth and SimpleFIN sync will ignore it. Transaction history is kept, and you can restore later.",
+        "Archive this account? It will leave net worth and bank sync will ignore it. Transaction history is kept, and you can restore later.",
       )
     ) {
       return;
@@ -1177,7 +1213,9 @@ function AccountsBody() {
         const showBankLogo =
           groupBy === "connection" &&
           group.title !== "Manual" &&
-          group.title !== "SimpleFIN";
+          group.title !== "SimpleFIN" &&
+          group.title !== "Plaid" &&
+          group.title !== "SimpleFIN + Plaid";
         const isManualGroup = group.key === "manual" || group.title === "Manual";
         return (
           <section
@@ -1306,7 +1344,7 @@ function AccountsBody() {
         <div className="rounded-2xl border border-dashed border-border bg-card/60 px-6 py-10 text-center">
           <p className="text-[0.9375rem] font-medium text-foreground">No connected accounts yet</p>
           <p className="mt-1 text-[0.8125rem] text-muted-foreground">
-            Sync SimpleFIN in Settings to pull bank accounts here.
+            Sync SimpleFIN in Settings to pull bank accounts here. Plaid backup can also add accounts.
           </p>
         </div>
       ) : null}

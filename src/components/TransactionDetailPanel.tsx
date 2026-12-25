@@ -19,6 +19,7 @@ import {
   formatTimestamp,
   money,
 } from "@/lib/format";
+import { txFeedSource, txFeedSourceLabel } from "@/lib/tx-source";
 import { cn } from "@/lib/utils";
 
 export type DetailTx = {
@@ -30,6 +31,8 @@ export type DetailTx = {
   category_id: number | null;
   account: string;
   notes: string;
+  asset_code?: string | null;
+  external_id?: string | null;
   created_at?: number | null;
   posted_at?: number | null;
   transacted_at?: number | null;
@@ -122,6 +125,8 @@ export function TransactionDetailPanel({
   // Parent may be absent from a filtered leaf list; parent_id still marks a split leg.
   const isChild =
     !!parent || (selected.parent_id != null && Number(selected.parent_id) > 0);
+  const feedSource = txFeedSource(detail.external_id ?? selected.external_id);
+  const holdingCode = String(detail.asset_code ?? selected.asset_code ?? "").trim();
 
   return (
     <div
@@ -171,6 +176,18 @@ export function TransactionDetailPanel({
               Split
             </span>
           ) : null}
+          {feedSource ? (
+            <span
+              className="inline-flex items-center rounded-full bg-muted px-2 py-[3px] text-[0.625rem] font-semibold uppercase tracking-[0.04em] text-muted-foreground"
+              title={
+                feedSource === "copilot"
+                  ? "Imported via Copilot CSV"
+                  : `Synced via ${txFeedSourceLabel(feedSource)}`
+              }
+            >
+              {txFeedSourceLabel(feedSource)}
+            </span>
+          ) : null}
         </div>
         <div className="mt-0.5 space-y-0.5 text-[0.6875rem] text-muted-foreground">
           {formatTimestamp(detail.transacted_at, dateFormat) ? (
@@ -200,23 +217,36 @@ export function TransactionDetailPanel({
             </p>
           ) : null}
         </div>
-        <h2
-          className={cn(
-            "mt-2 flex items-center gap-2 text-[1.625rem] font-semibold tracking-[-0.03em] text-foreground",
-            isPendingTx(detail) && "italic text-muted-foreground",
-          )}
-        >
-          {detail.recurring ? <RecurringMark name={detail.recurring_name} /> : null}
-          <span className="min-w-0 truncate">{detail.title}</span>
-        </h2>
-        <p
-          className={cn(
-            "mono mt-1 text-[1.75rem] font-semibold tracking-[-0.02em] tabular-nums",
-            (detail.amount || 0) > 0 ? "text-good" : "text-foreground",
-          )}
-        >
-          {money(detail.amount || 0)}
-        </p>
+        <div className="mt-2 flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <h2
+              className={cn(
+                "flex items-center gap-2 text-[1.625rem] font-semibold tracking-[-0.03em] text-foreground",
+                isPendingTx(detail) && "italic text-muted-foreground",
+              )}
+            >
+              {detail.recurring ? <RecurringMark name={detail.recurring_name} /> : null}
+              <span className="min-w-0 truncate">{detail.title}</span>
+            </h2>
+            <p
+              className={cn(
+                "mono mt-1 text-[1.75rem] font-semibold tracking-[-0.02em] tabular-nums",
+                (detail.amount || 0) > 0 ? "text-good" : "text-foreground",
+              )}
+            >
+              {money(detail.amount || 0)}
+            </p>
+          </div>
+          {holdingCode ? (
+            <div
+              className="mono mt-0.5 inline-flex min-w-[4.5rem] shrink-0 items-center justify-center rounded-[8px] bg-accent px-2.5 py-1 text-[1.375rem] font-semibold tracking-[0.08em] text-accent-foreground"
+              title={`Holding ${holdingCode}`}
+              aria-label={`Holding code ${holdingCode}`}
+            >
+              {holdingCode}
+            </div>
+          ) : null}
+        </div>
         {isParent && (selected.children || []).length > 0 ? (
           <div className="mt-4 space-y-1.5 rounded-xl border border-border bg-muted/30 p-3">
             <p className="text-[0.6875rem] font-semibold tracking-wide text-muted-foreground uppercase">

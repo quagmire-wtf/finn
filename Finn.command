@@ -22,12 +22,15 @@ if [[ -d public ]]; then
   cp -R public .next/standalone/public
 fi
 
-export PORT="${PORT:-1688}"
-export HOSTNAME="${HOSTNAME:-0.0.0.0}"
+# Next standalone binds to HOSTNAME. macOS already sets HOSTNAME to the
+# computer name (for example Endeavor-Studio.local), so keep a dedicated bind.
+export PORT="${FINN_PORT:-1688}"
+export HOSTNAME="${FINN_HOSTNAME:-0.0.0.0}"
 export FINN_DATA_DIR="${FINN_DATA_DIR:-$ROOT/data}"
 export FINN_BOOTSTRAP="${FINN_BOOTSTRAP:-$ROOT/config/finn-bootstrap.json}"
 export FINN_SIMPLEFIN_CONFIG="${FINN_SIMPLEFIN_CONFIG:-$ROOT/config/simplefin.json}"
 export FINN_AI_CONFIG="${FINN_AI_CONFIG:-$ROOT/config/ai-config.json}"
 
 echo "Finn → http://127.0.0.1:${PORT}"
+echo "Finn listens on all hosts at port ${PORT} (localhost, this Mac's name, LAN)."
 exec node .next/standalone/server.js

@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, type MouseEvent } from "react";
+import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { money } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -368,10 +368,13 @@ export function MonthSpendBars({
   days,
   className,
   stroke = GOOD,
+  barHref,
 }: {
-  days: { day: number; spent: number }[];
+  days: { day: number; date?: string; spent: number }[];
   className?: string;
   stroke?: string;
+  /** Build a Transactions URL for a day; omit / return null to keep it non-clickable. */
+  barHref?: (day: { day: number; date?: string; spent: number }) => string | null;
 }) {
   if (!days.length) {
     return <div className={cn("h-28 w-full rounded-lg bg-muted/50", className)} />;
@@ -383,24 +386,37 @@ export function MonthSpendBars({
       <div className="flex h-28 w-full items-end gap-px">
         {days.map((d) => {
           const h = d.spent > 0 ? Math.max(3, (d.spent / max) * 100) : 2;
-          return (
+          const href = barHref?.(d) || null;
+          const tip = `Day ${d.day}: ${money(d.spent)}`;
+          const bar = (
             <div
-              key={d.day}
-              className="relative h-full min-w-0 flex-1"
-              title={`Day ${d.day}: ${d.spent.toFixed(2)}`}
-            >
-              <div
-                className={cn(
-                  "absolute bottom-0 left-1/2 w-[70%] max-w-[12px] -translate-x-1/2 rounded-t-sm transition-all",
-                  neonClassForStroke(stroke),
-                  d.day === today && "ring-1 ring-foreground/30 ring-offset-1 ring-offset-background",
-                )}
-                style={{
-                  height: `${h}%`,
-                  background: stroke,
-                  opacity: d.spent > 0 ? 1 : 0.12,
-                }}
-              />
+              className={cn(
+                "absolute bottom-0 left-1/2 w-[70%] max-w-[12px] -translate-x-1/2 rounded-t-sm transition-all",
+                neonClassForStroke(stroke),
+                d.day === today && "ring-1 ring-foreground/30 ring-offset-1 ring-offset-background",
+              )}
+              style={{
+                height: `${h}%`,
+                background: stroke,
+                opacity: d.spent > 0 ? 1 : 0.12,
+              }}
+            />
+          );
+          const colClass = cn(
+            "relative h-full min-w-0 flex-1 rounded-sm outline-none",
+            href &&
+              "cursor-pointer transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring",
+          );
+          if (href) {
+            return (
+              <a key={d.day} href={href} className={colClass} title={tip} aria-label={tip}>
+                {bar}
+              </a>
+            );
+          }
+          return (
+            <div key={d.day} className={colClass} title={tip}>
+              {bar}
             </div>
           );
         })}
@@ -592,22 +608,29 @@ function NetFlowYAxis({
   scaleMax: number;
   side: "left" | "right";
 }) {
+  const longest = ticks
+    .map((value) => softAxisMoney(value))
+    .reduce((best, label) => (label.length > best.length ? label : best), "$0");
+
   return (
-    <div
-      className={cn(
-        "relative h-56 w-9 shrink-0 select-none",
-        side === "left" ? "pr-1" : "pl-1",
-      )}
-      aria-hidden
-    >
+    <div className="relative h-56 shrink-0 select-none overflow-visible" aria-hidden>
+      {/* In-flow sizer: absolute ticks do not grow the column, so width follows the longest label. */}
+      <span
+        className={cn(
+          "invisible block whitespace-nowrap px-1.5 text-[0.5625rem] tabular-nums leading-none",
+          side === "left" ? "text-right" : "text-left",
+        )}
+      >
+        {longest}
+      </span>
       {ticks.map((value) => {
         const top = ((scaleMax - value) / (2 * scaleMax)) * 100;
         return (
           <span
             key={`${side}-${value}`}
             className={cn(
-              "absolute text-[0.5625rem] tabular-nums leading-none text-muted-foreground/45",
-              side === "left" ? "right-1 text-right" : "left-1 text-left",
+              "absolute whitespace-nowrap text-[0.5625rem] tabular-nums leading-none text-muted-foreground/45",
+              side === "left" ? "right-1.5 text-right" : "left-1.5 text-left",
             )}
             style={{ top: `${top}%`, transform: "translateY(-50%)" }}
           >
@@ -621,8 +644,9 @@ function NetFlowYAxis({
 
 /**
  * Diverging net cash-flow bars: positive above the axis (good), negative below (bad).
- * Columns flex to fill the available width; horizontal scroll only when the period
- * is dense enough that min column widths overflow. Starts scrolled to the latest period.
+ * Columns flex to fill the available width, and grow to the label width when needed.
+ * Horizontal scroll starts only after those columns no longer fit. Starts scrolled to the latest period.
+ * Hover labels get a gutter above and below the plot, plus side padding, so the chart grows to fit them.
  * Month axis uses single letters; soft range sits top-right.
  * Soft Y grid with labels on both sides. Value labels show on hover only.
  */
@@ -642,13 +666,51 @@ export function NetFlowBars({
   barHref?: (bar: { key: string; label: string; net: number }) => string | null;
 }) {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const labelProbeRef = useRef<HTMLSpanElement>(null);
+  const hoverProbeRef = useRef<HTMLSpanElement>(null);
   const barsKey = bars.map((b) => b.key).join("|");
+  const dayGrain = grain === "day";
+  const axisText = dayGrain ? "text-[0.5625rem]" : "text-[0.625rem]";
+  const axisLabels = bars.map((b) =>
+    dayGrain ? b.key.slice(-2).replace(/^0/, "") || b.label : monthAxisLetter(b.key),
+  );
+  const longestAxisLabel = axisLabels.reduce(
+    (best, label) => (label.length >= best.length ? label : best),
+    "",
+  );
+  const longestHoverLabel = bars.reduce(
+    (best, bar) => (bar.label.length >= best.length ? bar.label : best),
+    "",
+  );
+  const longestHoverMoney = bars.reduce((best, bar) => {
+    const text = money(Math.round(Number(bar.net) * 100) / 100);
+    return text.length >= best.length ? text : best;
+  }, "");
+  const [labelColPx, setLabelColPx] = useState(0);
+  const [hoverBox, setHoverBox] = useState({ w: 0, h: 0 });
 
   useLayoutEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
     el.scrollLeft = el.scrollWidth;
-  }, [barsKey, grain]);
+  }, [barsKey, grain, hoverBox.w, labelColPx]);
+
+  useLayoutEffect(() => {
+    const probe = labelProbeRef.current;
+    if (!probe) return;
+    const width = Math.ceil(probe.getBoundingClientRect().width);
+    setLabelColPx(width > 0 ? width + 6 : 0);
+  }, [barsKey, grain, longestAxisLabel]);
+
+  useLayoutEffect(() => {
+    const probe = hoverProbeRef.current;
+    if (!probe) return;
+    const rect = probe.getBoundingClientRect();
+    setHoverBox({
+      w: Math.ceil(rect.width),
+      h: Math.ceil(rect.height),
+    });
+  }, [barsKey, grain, longestHoverLabel, longestHoverMoney]);
 
   if (!bars.length) {
     return (
@@ -666,10 +728,10 @@ export function NetFlowBars({
   const maxAbs = Math.max(...bars.map((b) => Math.abs(Number(b.net) || 0)), 1);
   const scaleMax = niceCeiling(maxAbs);
   const ticks = [scaleMax, scaleMax / 2, 0, -scaleMax / 2, -scaleMax];
-  const dayGrain = grain === "day";
-  const axisText = dayGrain ? "text-[0.5625rem]" : "text-[0.625rem]";
-  const minColPx = dayGrain ? 10 : 14;
-  const trackMinWidth = `max(100%, ${bars.length * minColPx}px)`;
+  const minColPx = Math.max(dayGrain ? 10 : 14, labelColPx);
+  const hoverGutterPx = hoverBox.h > 0 ? hoverBox.h + 6 : 0;
+  const sidePadPx = hoverBox.w > 0 ? Math.ceil(hoverBox.w / 2) + 4 : 2;
+  const trackMinWidth = `max(100%, ${bars.length * minColPx + sidePadPx * 2}px)`;
   const rangeLabel =
     !dayGrain && bars.length
       ? softMonthRangeLabel(bars[0]!.key, bars[bars.length - 1]!.key)
@@ -687,11 +749,37 @@ export function NetFlowBars({
           ) : null}
         </div>
       ) : null}
-      <div className="flex w-full items-start gap-0.5">
-        <NetFlowYAxis ticks={ticks} scaleMax={scaleMax} side="left" />
+      <div className="relative flex w-full items-start gap-0.5">
+        <span
+          ref={labelProbeRef}
+          className={cn(
+            "pointer-events-none invisible absolute whitespace-nowrap leading-tight",
+            axisText,
+          )}
+          aria-hidden
+        >
+          {longestAxisLabel}
+        </span>
+        <span
+          ref={hoverProbeRef}
+          className="pointer-events-none invisible absolute whitespace-nowrap rounded px-1.5 py-1 text-[0.6875rem] font-medium leading-none"
+          aria-hidden
+        >
+          <span className="flex flex-col items-center gap-0.5">
+            <span className="text-[0.625rem] font-medium leading-none">{longestHoverLabel}</span>
+            <span className="tabular-nums leading-none">{longestHoverMoney}</span>
+          </span>
+        </span>
+        <div className="flex shrink-0 flex-col" style={{ paddingTop: hoverGutterPx }}>
+          <NetFlowYAxis ticks={ticks} scaleMax={scaleMax} side="left" />
+        </div>
         <div ref={scrollerRef} className="min-w-0 flex-1 overflow-x-auto [scrollbar-gutter:stable]">
-          <div className="relative h-64 w-full" style={{ minWidth: trackMinWidth }}>
-            <div className="pointer-events-none absolute inset-x-0 top-0 z-0 h-56" aria-hidden>
+          <div className="relative w-full" style={{ minWidth: trackMinWidth }}>
+            <div
+              className="pointer-events-none absolute z-0 h-56"
+              style={{ top: hoverGutterPx, left: sidePadPx, right: sidePadPx }}
+              aria-hidden
+            >
               {ticks.map((value) => {
                 const top = ((scaleMax - value) / (2 * scaleMax)) * 100;
                 const zero = value === 0;
@@ -707,8 +795,11 @@ export function NetFlowBars({
                 );
               })}
             </div>
-            <div className="relative z-[1] flex h-64 w-full items-stretch gap-px px-0.5">
-              {bars.map((b) => {
+            <div
+              className="relative z-[1] flex w-full items-stretch gap-px"
+              style={{ paddingLeft: sidePadPx, paddingRight: sidePadPx }}
+            >
+              {bars.map((b, index) => {
                 const net = Math.round(Number(b.net) * 100) / 100;
                 const pct = Math.min(100, (Math.abs(net) / scaleMax) * 100);
                 const positive = net > 0;
@@ -716,9 +807,7 @@ export function NetFlowBars({
                 const href = barHref?.(b) || null;
                 const tip = `${b.label}: ${money(net)}`;
                 const barHeight = `${Math.max(pct > 0 ? 6 : 0, pct)}%`;
-                const axisLabel = dayGrain
-                  ? b.key.slice(-2).replace(/^0/, "") || b.label
-                  : monthAxisLetter(b.key);
+                const axisLabel = axisLabels[index] ?? b.label;
                 const hoverLabel = (
                   <span className="flex flex-col items-center gap-0.5">
                     <span className="text-[0.625rem] font-medium leading-none text-muted-foreground">
@@ -734,11 +823,15 @@ export function NetFlowBars({
                   negative && "text-bad",
                 );
                 const colClass = cn(
-                  "group relative flex min-w-0 flex-1 flex-col items-center rounded-md outline-none",
+                  "group relative z-0 flex min-w-0 flex-1 flex-col items-center rounded-md outline-none hover:z-20 focus-visible:z-20",
                   href &&
                     "cursor-pointer transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring",
                 );
-                const colStyle = { minWidth: minColPx };
+                const colStyle = {
+                  minWidth: minColPx,
+                  paddingTop: hoverGutterPx,
+                  paddingBottom: hoverGutterPx,
+                };
                 const body = (
                   <>
                     <div className="relative flex h-56 w-full flex-col">
@@ -777,7 +870,7 @@ export function NetFlowBars({
                     </div>
                     <span
                       className={cn(
-                        "mt-1 max-w-full truncate text-center leading-tight text-muted-foreground",
+                        "mt-1 whitespace-nowrap text-center leading-tight text-muted-foreground",
                         axisText,
                       )}
                     >
@@ -810,7 +903,9 @@ export function NetFlowBars({
             </div>
           </div>
         </div>
-        <NetFlowYAxis ticks={ticks} scaleMax={scaleMax} side="right" />
+        <div className="flex shrink-0 flex-col" style={{ paddingTop: hoverGutterPx }}>
+          <NetFlowYAxis ticks={ticks} scaleMax={scaleMax} side="right" />
+        </div>
       </div>
     </div>
   );

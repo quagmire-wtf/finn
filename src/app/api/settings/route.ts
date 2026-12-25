@@ -43,6 +43,7 @@ import {
   parseCronInterval,
 } from "@/lib/simplefin-cron-prefs";
 import { loadLogoDevToken } from "@/lib/bank-logo";
+import { plaidStatusPayload } from "@/lib/plaid";
 import { getDb, getSetting, reopenDb, setSetting, type Tag } from "@/lib/db";
 import { getRequestSession } from "@/lib/session";
 import { setBackgroundDek, withRequestDekAsync } from "@/lib/session-sync";
@@ -174,6 +175,7 @@ function payload() {
       publishableKey: loadLogoDevToken(getSetting("logo_dev_publishable_key", "")),
       hasKey: !!loadLogoDevToken(getSetting("logo_dev_publishable_key", "")),
     },
+    plaid: plaidStatusPayload(),
     storage,
   };
 }

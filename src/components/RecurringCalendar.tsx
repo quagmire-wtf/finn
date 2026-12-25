@@ -27,6 +27,8 @@ export type CalendarMatchedEvent = {
   amount: number;
   count: number;
   projected?: boolean;
+  card_due?: boolean;
+  account_id?: number;
 };
 
 type TitleTotal = {
@@ -95,6 +97,7 @@ export function RecurringCalendar({
     let total = 0;
     let count = 0;
     for (const e of events) {
+      if (e.card_due) continue;
       total += e.amount;
       count += e.count;
       const cur = titleMap.get(e.recurring_id);
@@ -244,7 +247,7 @@ export function RecurringCalendar({
               const visible = dayEvents.slice(0, MAX_CHIPS);
               const overflow = dayEvents.length - visible.length;
               const dayTotal = dayEvents.reduce((s, e) => s + e.amount, 0);
-              const hasSelected = dayEvents.some((e) => e.recurring_id === selectedId);
+              const hasSelected = dayEvents.some((e) => !e.card_due && e.recurring_id === selectedId);
               const headerByTitle = dayEvents
                 .map((e) => `${e.name} ${money(e.amount)}`)
                 .join(" · ");
@@ -288,16 +291,20 @@ export function RecurringCalendar({
                       const projected = !!e.projected;
                       return (
                         <button
-                          key={`${e.recurring_id}-${e.date}-${projected ? "p" : "m"}`}
+                          key={`${e.card_due ? `card-${e.account_id}` : e.recurring_id}-${e.date}-${projected ? "p" : "m"}`}
                           type="button"
                           title={`${e.name} · ${money(e.amount)}${
-                            projected
-                              ? " (projected)"
-                              : e.count > 1
-                                ? ` (${e.count} txs)`
-                                : ""
+                            e.card_due
+                              ? " (card due)"
+                              : projected
+                                ? " (projected)"
+                                : e.count > 1
+                                  ? ` (${e.count} txs)`
+                                  : ""
                           }`}
-                          onClick={() => onSelect(e.recurring_id)}
+                          onClick={() => {
+                            if (!e.card_due) onSelect(e.recurring_id);
+                          }}
                           disabled={loading}
                           className={cn(
                             "flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-left text-[0.6875rem] transition-colors",

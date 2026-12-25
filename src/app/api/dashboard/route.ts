@@ -7,14 +7,17 @@ import { LEAF_TX_SQL } from "@/lib/tx-splits";
 
 export const runtime = "nodejs";
 
-/** Spend that counts toward the monthly envelope (uncategorized included; excluded cats omitted). */
+/** Spend that counts toward the monthly envelope. Uncategorized stays in; excluded and transfer cats are omitted. */
+const MONTH_SPEND_SQL = `t.amount < 0
+    AND COALESCE(c.excluded, 0) = 0
+    AND COALESCE(c.kind, '') != 'transfer'`;
+
 const MONTH_SPENT_SQL = `
-  SELECT COALESCE(SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END), 0) AS spent,
-         COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS income
+  SELECT COALESCE(SUM(CASE WHEN ${MONTH_SPEND_SQL} THEN -t.amount ELSE 0 END), 0) AS spent,
+         COALESCE(SUM(CASE WHEN t.amount > 0 AND COALESCE(c.excluded, 0) = 0 THEN t.amount ELSE 0 END), 0) AS income
   FROM ledger.transactions t
   LEFT JOIN categories c ON c.id = t.category_id
   WHERE substr(t.date, 1, 7) = ?
-    AND COALESCE(c.excluded, 0) = 0
     AND ${LEAF_TX_SQL}
 `;
 
@@ -133,11 +136,11 @@ export async function GET() {
   const daily = db
     .prepare(
       `SELECT CAST(substr(t.date, 9, 2) AS INTEGER) AS day,
-              SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END) AS spent
+              SUM(-t.amount) AS spent
        FROM ledger.transactions t
        LEFT JOIN categories c ON c.id = t.category_id
        WHERE substr(t.date, 1, 7) = ?
-         AND COALESCE(c.excluded, 0) = 0
+         AND ${MONTH_SPEND_SQL}
          AND ${LEAF_TX_SQL}
        GROUP BY day`,
     )

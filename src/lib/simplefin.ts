@@ -12,6 +12,7 @@ import {
   getSetting,
   isAccountArchived,
   isAccountSyncTransactionsEnabled,
+  listHoldings,
   listSimplefinTransactionSyncBridgeIds,
   relinkSimplefinAccount,
   replaceAccountHoldings,
@@ -20,6 +21,8 @@ import {
 } from "./db";
 import { applyRulesToTransactionIds } from "./rules";
 import { getUnlockDek } from "./session-sync";
+import { extractTxAssetCode } from "./tx-asset";
+import { dropStaleDuplicateFindings } from "./tx-dedupe";
 import { syncChildrenFromParent } from "./tx-splits";
 import {
   loadEncryptedSimplefinUrl,
@@ -270,6 +273,8 @@ type SfAccount = {
     amount?: string | number;
     description?: string;
     payee?: string;
+    memo?: string;
+    extra?: unknown;
     pending?: boolean;
     transacted_at?: number | string;
   }[];
@@ -789,6 +794,8 @@ function claimPendingTwin(input: {
   bankTitle: string;
   postedAt: number | null;
   transactedAt: number | null;
+  feedMemo: string;
+  assetCode: string;
   usedPendingIds: Set<number>;
 }): { id: number; oldExternalId: string; category_id: number | null } | null {
   const db = getDb();
@@ -839,6 +846,14 @@ function claimPendingTwin(input: {
        original_title = CASE
          WHEN trim(COALESCE(original_title, '')) = '' THEN ?
          ELSE original_title
+       END,
+       feed_memo = CASE
+         WHEN trim(?) != '' THEN ?
+         ELSE feed_memo
+       END,
+       asset_code = CASE
+         WHEN trim(?) != '' THEN ?
+         ELSE asset_code
        END
      WHERE id = ?`,
   ).run(
@@ -847,6 +862,10 @@ function claimPendingTwin(input: {
     input.transactedAt,
     input.date,
     input.bankTitle,
+    input.feedMemo,
+    input.feedMemo,
+    input.assetCode,
+    input.assetCode,
     best.id,
   );
 
@@ -971,14 +990,22 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
     "SELECT 1 AS n FROM ledger.transactions WHERE external_id = ? AND deleted_at IS NULL",
   );
   const insert = db.prepare(
-    `INSERT INTO ledger.transactions (date, title, original_title, amount, category_id, account, notes, external_id, created_at, posted_at, transacted_at, pending)
-     VALUES (?, ?, ?, ?, NULL, ?, '', ?, ?, ?, ?, ?)
+    `INSERT INTO ledger.transactions (date, title, original_title, amount, category_id, account, notes, feed_memo, asset_code, external_id, created_at, posted_at, transacted_at, pending)
+     VALUES (?, ?, ?, ?, NULL, ?, '', ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(external_id) DO UPDATE SET
        pending = excluded.pending,
        -- Capture bank payee once if we never stored it; never clobber display title.
        original_title = CASE
          WHEN trim(COALESCE(transactions.original_title, '')) = '' THEN excluded.original_title
          ELSE transactions.original_title
+       END,
+       feed_memo = CASE
+         WHEN trim(excluded.feed_memo) != '' THEN excluded.feed_memo
+         ELSE transactions.feed_memo
+       END,
+       asset_code = CASE
+         WHEN trim(excluded.asset_code) != '' THEN excluded.asset_code
+         ELSE transactions.asset_code
        END,
        posted_at = CASE
          WHEN excluded.posted_at IS NOT NULL THEN excluded.posted_at
@@ -1068,6 +1095,7 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
       if (!isAccountSyncTransactionsEnabled(account)) continue;
       accountIds.add(String(account.id));
       syncedAccountNames.add(account.name);
+      const holdingSymbols = listHoldings({ accountId: account.id }).map((h) => h.symbol);
       for (const t of acct.transactions || []) {
         const id = t.id ? `sf:${acct.id || accountName}:${t.id}` : null;
         if (!id) continue;
@@ -1090,6 +1118,14 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
         if (!Number.isFinite(amount)) continue;
         // SimpleFIN's field is still called payee; keep a frozen copy as original_title.
         const title = String(t.payee || t.description || "Transaction").trim() || "Transaction";
+        const feedMemo = String(t.memo || "").trim();
+        const assetCode = extractTxAssetCode({
+          memo: feedMemo,
+          extra: t.extra,
+          description: t.description,
+          payee: t.payee,
+          holdingSymbols,
+        });
 
         // Posted id replaces a pending authorization: reuse the pending row so a user
         // rename/categorization doesn't leave a twin.
@@ -1102,6 +1138,8 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
             bankTitle: title,
             postedAt,
             transactedAt,
+            feedMemo,
+            assetCode,
             usedPendingIds: usedPendingClaimIds,
           });
           if (claimed) {
@@ -1122,6 +1160,8 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
           title,
           amount,
           account.name,
+          feedMemo,
+          assetCode,
           id,
           createdAt,
           postedAt,
@@ -1180,6 +1220,7 @@ export async function syncSimplefin(opts: SyncSimplefinOpts = {}) {
   const rulesApplied = ruleTargets.length ? applyRulesToTransactionIds(ruleTargets).applied : 0;
 
   const deduped = dedupeSimplefinAliases();
+  dropStaleDuplicateFindings();
   captureBalanceSnapshot();
   setSetting("simplefin_last_sync", String(now));
 

@@ -138,6 +138,8 @@ type Tx = {
   category_id: number | null;
   account: string;
   notes: string;
+  asset_code?: string | null;
+  external_id?: string | null;
   created_at?: number | null;
   posted_at?: number | null;
   transacted_at?: number | null;

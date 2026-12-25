@@ -27,7 +27,7 @@ export function isManualAccount(a: {
   account_type?: string | null;
   external_id?: string | null;
 }) {
-  // Connected SimpleFIN rows must never count as Manual, even if account_type
+  // Connected feed rows must never count as Manual, even if account_type
   // was left as "manual" after a bad alias merge.
   if (a.external_id != null && String(a.external_id).trim() !== "") return false;
   return (a.account_type || "") === "manual";

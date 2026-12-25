@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { inferAccountType } from "@/lib/account-types";
 import {
   findDuplicateGroupsFromRows,
+  isDistinctInvestmentFeedGroup,
   titlesLooselyMatch,
   type DedupeScanRow,
 } from "@/lib/tx-dedupe";
@@ -13,6 +15,9 @@ function row(
   return {
     original_title: partial.original_title ?? partial.title,
     notes: partial.notes ?? "",
+    feed_memo: partial.feed_memo ?? "",
+    asset_code: partial.asset_code ?? "",
+    account_type: partial.account_type ?? inferAccountType(partial.account),
     created_at: partial.created_at ?? partial.id,
     pending: partial.pending ?? 0,
     category_id: partial.category_id ?? null,
@@ -112,6 +117,103 @@ test("Pass 1 groups Rocket Mortgage across adjacent days (cross-import)", () => 
   const { groups, groupCount } = findDuplicateGroupsFromRows(rows);
   assert.equal(groupCount, 1);
   assert.deepEqual(groupIds(groups), ["7765,10029"]);
+});
+
+test("Pass 1 groups SimpleFIN and Plaid across adjacent days and keeps SimpleFIN", () => {
+  const rows = [
+    row({
+      id: 20,
+      date: "2026-12-07",
+      title: "Coffee Shop",
+      amount: -5,
+      account: "Ally-K",
+      external_id: "plaid:tx-1",
+    }),
+    row({
+      id: 10,
+      date: "2026-12-06",
+      title: "SQ *COFFEE SHOP",
+      amount: -5,
+      account: "Ally-K",
+      external_id: "sf:ACT-1:TRN-p",
+    }),
+  ];
+  const { groups, groupCount } = findDuplicateGroupsFromRows(rows);
+  assert.equal(groupCount, 1);
+  assert.equal(groups[0]?.keepId, 10);
+});
+
+test("Pass 1 does not group same-day stock lending rows with distinct SimpleFIN ids", () => {
+  const rows = [
+    row({
+      id: 20495,
+      date: "2026-12-07",
+      title: "Stock Lending",
+      amount: 0.01,
+      account: "Robinhood-IRA",
+      external_id: "sf:ACT-IRA:TRN-1",
+    }),
+    row({
+      id: 20496,
+      date: "2026-12-07",
+      title: "Stock Lending",
+      amount: 0.01,
+      account: "Robinhood-IRA",
+      external_id: "sf:ACT-IRA:TRN-2",
+    }),
+  ];
+  const { groupCount } = findDuplicateGroupsFromRows(rows);
+  assert.equal(groupCount, 0);
+  assert.equal(isDistinctInvestmentFeedGroup(rows), true);
+});
+
+test("Pass 1 still groups Copilot and SimpleFIN stock lending twins", () => {
+  const rows = [
+    row({
+      id: 1,
+      date: "2026-12-07",
+      title: "Stock Lending",
+      amount: 0.01,
+      account: "Robinhood-IRA",
+      external_id: "copilot:2026-12-07|Stock Lending|0.01|Robinhood-IRA",
+    }),
+    row({
+      id: 2,
+      date: "2026-12-07",
+      title: "Stock Lending",
+      amount: 0.01,
+      account: "Robinhood-IRA",
+      external_id: "sf:ACT-IRA:TRN-1",
+    }),
+  ];
+  const { groupCount } = findDuplicateGroupsFromRows(rows);
+  assert.equal(groupCount, 1);
+  assert.equal(isDistinctInvestmentFeedGroup(rows), false);
+});
+
+test("Pass 1 does not group same-day stock lending rows with different asset codes", () => {
+  const rows = [
+    row({
+      id: 20495,
+      date: "2026-12-07",
+      title: "Stock Lending",
+      amount: 0.01,
+      account: "Robinhood-IRA",
+      external_id: "sf:ACT-IRA:TRN-1",
+      asset_code: "AAPL",
+    }),
+    row({
+      id: 20496,
+      date: "2026-12-07",
+      title: "Stock Lending",
+      amount: 0.01,
+      account: "Robinhood-IRA",
+      external_id: "sf:ACT-IRA:TRN-2",
+      asset_code: "MSFT",
+    }),
+  ];
+  const { groupCount } = findDuplicateGroupsFromRows(rows);
+  assert.equal(groupCount, 0);
 });
 
 test("Pass 1 does not group same-source unrelated titles", () => {

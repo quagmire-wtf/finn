@@ -8,6 +8,8 @@ import {
   getDb,
   getSetting,
   isAccountArchived,
+  isFeedLinkedAccount,
+  listPlaidLinksForAccount,
   nextAccountColor,
   type Account,
 } from "@/lib/db";
@@ -58,10 +60,14 @@ function listAccounts(includeArchived: boolean) {
   const rows = listAccountsLight(includeArchived);
   return rows.map((a) => {
     const st = statsByName.get(a.name);
+    const plaidLinked = listPlaidLinksForAccount(a.id).length > 0;
+    const simplefin = String(a.external_id || "").startsWith("sf:");
+    const plaidOnly = String(a.external_id || "").startsWith("plaid:");
     return {
       ...a,
       tx_count: Number(st?.tx_count || 0),
       tx_sum: Number(st?.tx_sum || 0),
+      feed: simplefin && plaidLinked ? "both" : simplefin ? "simplefin" : plaidLinked || plaidOnly ? "plaid" : "manual",
     };
   });
 }
@@ -233,9 +239,9 @@ export async function PATCH(req: NextRequest) {
 
   // SimpleFIN transaction sync opt-in (active linked accounts only).
   if (body.sync_transactions !== undefined) {
-    if (!cur.external_id || !String(cur.external_id).trim()) {
+    if (!isFeedLinkedAccount(cur)) {
       return NextResponse.json(
-        { error: "Only SimpleFIN accounts can toggle transaction sync." },
+        { error: "Only feed-linked accounts can toggle transaction sync." },
         { status: 400 },
       );
     }

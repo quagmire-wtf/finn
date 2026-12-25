@@ -66,6 +66,30 @@ export function getSession(id: string | null | undefined) {
   return rec;
 }
 
+export function requestIsHttps(req: Request) {
+  const forwarded = String(req.headers.get("x-forwarded-proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwarded) return forwarded === "https";
+  try {
+    return new URL(req.url).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** Session cookies stay usable on HTTP LAN / .local hosts. Secure only on HTTPS. */
+export function sessionCookieOptions(req: Request, extra?: { maxAge?: number }) {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    path: "/",
+    secure: requestIsHttps(req),
+    ...extra,
+  };
+}
+
 export async function readSessionIdFromCookies() {
   const jar = await cookies();
   return jar.get(SESSION_COOKIE)?.value || null;

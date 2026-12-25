@@ -47,11 +47,7 @@ import { useAskSidebarHostOptional } from "@/components/ask/AskSidebarHost";
 import { useSettingsSidebarHostOptional } from "@/components/SettingsSidebarHost";
 import { useQuorumPresence } from "@/components/QuorumPresence";
 import { useTheme } from "@/components/ThemeProvider";
-import {
-  isSimplefinSyncing,
-  runSimplefinSync,
-  subscribeSimplefinSync,
-} from "@/lib/simplefin-sync";
+import { isBankSyncing, runBankSync, subscribeBankSync } from "@/lib/bank-sync";
 import { skipNextBackTrack } from "@/lib/back-track";
 import { cn } from "@/lib/utils";
 
@@ -403,7 +399,7 @@ function SidebarBody({
 }) {
   const [accounts, setAccounts] = useState<SideAccount[]>([]);
   const [openTypes, setOpenTypes] = useState<Record<string, boolean>>({});
-  const [syncing, setSyncing] = useState(isSimplefinSyncing);
+  const [syncing, setSyncing] = useState(isBankSyncing);
   const [pendingHref, setPendingHref] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -427,7 +423,7 @@ function SidebarBody({
     };
   }, [loadAccounts]);
 
-  useEffect(() => subscribeSimplefinSync(setSyncing), []);
+  useEffect(() => subscribeBankSync(setSyncing), []);
 
   useEffect(() => {
     setOpenTypes(readStoredSections());
@@ -462,7 +458,7 @@ function SidebarBody({
   };
 
   const refresh = () => {
-    void runSimplefinSync();
+    void runBankSync();
   };
 
   const askHost = useAskSidebarHostOptional();

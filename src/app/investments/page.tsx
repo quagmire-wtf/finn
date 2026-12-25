@@ -264,7 +264,7 @@ export default function InvestmentsPage() {
                 {accounts.length === 0 && (
                   <p className="px-5 py-8 text-sm text-muted-foreground">
                     No investment accounts yet. Rename or set type to Investment on the Accounts page
-                    after a SimpleFIN sync.
+                    after a SimpleFIN or Plaid sync.
                   </p>
                 )}
                 {!loading ? <FinnVanityComponent className="mb-2" /> : null}
@@ -344,8 +344,8 @@ export default function InvestmentsPage() {
                   })}
                   {accountHoldings.length === 0 && (
                     <p className="px-4 py-6 text-sm text-muted-foreground">
-                      No holdings yet. Run a SimpleFIN sync; Bridge only returns positions for some
-                      investment accounts.
+                      No holdings yet. Run a SimpleFIN or Plaid sync; not every investment account
+                      returns positions.
                     </p>
                   )}
                 </div>

@@ -1,3 +1,4 @@
+import { listMappedCreditCardDues, type CreditCardDue } from "./card-liabilities";
 import { getDb, type Recurring } from "./db";
 import { monthKey, todayIso } from "./format";
 import { occurrencesInMonth } from "./recurring-calendar";
@@ -311,6 +312,7 @@ function syncFromHistory(
 export function listRecurrings(): {
   summary: { leftToPay: number; paidSoFar: number };
   recurrings: RecurringRow[];
+  cardDues: CreditCardDue[];
 } {
   const db = getDb();
   const month = monthKey();
@@ -415,6 +417,7 @@ export function listRecurrings(): {
       paidSoFar: Math.round(paidSoFar * 100) / 100,
     },
     recurrings,
+    cardDues: listMappedCreditCardDues(),
   };
 }
 
@@ -459,7 +462,7 @@ export function getRecurringDetail(id: number) {
       ? (
           db
             .prepare(
-              `SELECT t.id, t.date, t.title, t.amount, t.account, t.notes, t.category_id,
+              `SELECT t.id, t.date, t.title, t.amount, t.account, t.notes, t.external_id, t.category_id,
                     t.posted_at, t.transacted_at, t.created_at, t.pending, t.parent_id,
                     t.split_index,
                     (SELECT name FROM categories WHERE id = t.category_id) AS category_name,
@@ -477,6 +480,7 @@ export function getRecurringDetail(id: number) {
             amount: number;
             account: string;
             notes: string;
+            external_id: string | null;
             category_id: number | null;
             category_name: string | null;
             category_icon: string | null;
@@ -562,6 +566,9 @@ export type RecurringCalendarEvent = {
   count: number;
   /** True when this is an expected cadence hit with no matched ledger yet. */
   projected: boolean;
+  /** Credit card due from Plaid Liabilities; not a user recurring rule. */
+  card_due?: boolean;
+  account_id?: number;
 };
 
 type CalendarRule = ActiveRecurringRule & {
@@ -593,8 +600,6 @@ export function listRecurringCalendarMonth(month: string): {
          AND trim(name) != ''`,
     )
     .all() as CalendarRule[];
-
-  if (!rules.length) return { month, events: [] };
 
   const txs = db
     .prepare(
@@ -667,6 +672,22 @@ export function listRecurringCalendarMonth(month: string): {
         projected: true,
       });
     }
+  }
+
+  for (const due of listMappedCreditCardDues()) {
+    const date = due.payment_due_date;
+    if (!date || date.slice(0, 7) !== month) continue;
+    grouped.set(`card:${due.account_id}:${date}`, {
+      date,
+      recurring_id: 0,
+      name: due.name,
+      icon: "💳",
+      amount: due.statement_balance != null ? -Math.abs(due.statement_balance) : 0,
+      count: due.paid ? 1 : 0,
+      projected: !due.paid,
+      card_due: true,
+      account_id: due.account_id,
+    });
   }
 
   const events = [...grouped.values()].sort((a, b) => {

@@ -6,8 +6,10 @@ import { Check, ChevronsDownUp, ChevronsUpDown, Copy } from "lucide-react";
 import { Shell } from "@/components/Shell";
 import type { ModelTypeaheadOption } from "@/components/ModelTypeahead";
 import {
+  formatUsdCost,
   parseAskMessageMeta,
   serializeAskMessageMeta,
+  sumAskChatCost,
   type AskAttachmentUpload,
   type ChatTurn,
   type ReasoningEffort,
@@ -105,8 +107,13 @@ export function AskChatPage() {
     }
   }, [query]);
 
+  /** Last model per provider, so switching providers in the composer restores each one's pick. */
+  const providerModelsRef = useRef<Partial<Record<AiProvider, string>>>({});
+  const modelsReqRef = useRef(0);
+
   const applyProviderModels = useCallback(
     async (nextProvider: AiProvider, savedModel: string) => {
+      const req = ++modelsReqRef.current;
       try {
         const res = await fetch("/api/ai", {
           method: "POST",
@@ -114,6 +121,7 @@ export function AskChatPage() {
           body: JSON.stringify({ action: "models", provider: nextProvider }),
         });
         const data = await res.json().catch(() => ({}));
+        if (req !== modelsReqRef.current) return;
         const nextModels: ModelTypeaheadOption[] = Array.isArray(data.models)
           ? data.models.map((m: { id: string; label?: string; loaded?: boolean }) => ({
               id: m.id,
@@ -124,12 +132,29 @@ export function AskChatPage() {
         setModels(nextModels);
         // Prefer a currently loaded local model over a stale Settings pick
         // (e.g. Bonsai saved but another model is loaded in LM Studio).
-        setModel(pickActiveModel(savedModel, nextModels, nextProvider));
+        const picked = pickActiveModel(savedModel, nextModels, nextProvider);
+        providerModelsRef.current[nextProvider] = picked;
+        setModel(picked);
       } catch {
+        if (req !== modelsReqRef.current) return;
         setModel(savedModel);
       }
     },
     [],
+  );
+
+  const switchProvider = useCallback(
+    (next: AiProvider) => {
+      if (model) providerModelsRef.current[provider] = model;
+      const saved = providerModelsRef.current[next] || "";
+      setProvider(next);
+      if (next !== provider) {
+        setModels([]);
+        setModel(saved);
+      }
+      void applyProviderModels(next, saved);
+    },
+    [applyProviderModels, model, provider],
   );
 
   const loadSettings = useCallback(async () => {
@@ -145,6 +170,12 @@ export function AskChatPage() {
       if (ai.reasoningEffort) setReasoning(ai.reasoningEffort as ReasoningEffort);
 
       const saved = String(ai.model || "").trim();
+      const slots = (ai.providers || {}) as Partial<Record<AiProvider, { model?: string }>>;
+      for (const p of ["lmstudio", "openrouter", "custom"] as AiProvider[]) {
+        const slotModel = String(slots[p]?.model || "").trim();
+        if (slotModel) providerModelsRef.current[p] = slotModel;
+      }
+      providerModelsRef.current[nextProvider] = saved;
       // Seed from settings, then refresh from the live provider catalog.
       const seedModels: ModelTypeaheadOption[] = Array.isArray(ai.models)
         ? ai.models.map((m: { id: string; label?: string; loaded?: boolean }) => ({
@@ -630,12 +661,28 @@ export function AskChatPage() {
     });
   }, [displayMessages, isRunning, live.chatId, live.thinking, chatId]);
 
+  const chatCost = useMemo(
+    () =>
+      sumAskChatCost(
+        displayMessages.filter((m) => m.role === "assistant").map((m) => m.meta),
+      ),
+    [displayMessages],
+  );
+
   return (
     <Shell
       title={title || "Ask Finn"}
       layout="fill"
       actions={
         <div className="flex items-center gap-2">
+          {chatCost.rounds >= 2 ? (
+            <span
+              className="font-mono text-xs tabular-nums text-muted-foreground"
+              title={`Total OpenRouter cost across ${chatCost.rounds} rounds`}
+            >
+              {formatUsdCost(chatCost.total)}
+            </span>
+          ) : null}
           <AskIconBtn
             title={expandThinking ? "Collapse all thinking" : "Expand all thinking"}
             aria-pressed={expandThinking}
@@ -697,10 +744,7 @@ export function AskChatPage() {
           onSend={onSend}
           onStop={() => void stop()}
           provider={provider}
-          onProviderChange={(p) => {
-            setProvider(p);
-            void applyProviderModels(p, model);
-          }}
+          onProviderChange={switchProvider}
           model={model}
           onModelChange={setModel}
           models={models}

@@ -174,6 +174,7 @@ type DetailTx = {
   amount: number;
   account: string;
   notes: string;
+  external_id?: string | null;
   category_id: number | null;
   category_name?: string | null;
   category_icon?: string | null;

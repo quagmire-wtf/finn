@@ -25,6 +25,10 @@ export type TxListFilters = {
   recurring?: Array<"yes" | "no">;
   /** pending = possible not AI-confirmed; confirmed = AI confirmed; none = not flagged */
   duplicateStatuses?: DuplicateFilterStatus[];
+  /** plaid | simplefin | copilot */
+  sources?: Array<"plaid" | "simplefin" | "copilot">;
+  /** hide = omit excluded categories; only = excluded categories alone. Both means no constraint. */
+  excludedModes?: Array<"hide" | "only">;
   tagIds?: number[];
   /**
    * top: bank shells + unsplit (default list pagination).
@@ -343,6 +347,29 @@ export function buildTxWhere(filters: TxListFilters): { sql: string; params: unk
     }
   }
 
+  if (filters.excludedModes?.length) {
+    const hide = filters.excludedModes.includes("hide");
+    const only = filters.excludedModes.includes("only");
+    if (hide && !only) clauses.push("COALESCE(c.excluded, 0) = 0");
+    else if (only && !hide) clauses.push("COALESCE(c.excluded, 0) = 1");
+  }
+
+  if (filters.sources?.length) {
+    const prefixes: Record<"plaid" | "simplefin" | "copilot", string> = {
+      simplefin: "sf:%",
+      plaid: "plaid:%",
+      copilot: "copilot:%",
+    };
+    const parts: string[] = [];
+    for (const source of filters.sources) {
+      const prefix = prefixes[source];
+      if (!prefix) continue;
+      parts.push("t.external_id LIKE ?");
+      params.push(prefix);
+    }
+    if (parts.length) clauses.push(`(${parts.join(" OR ")})`);
+  }
+
   return { sql: clauses.join(" AND "), params };
 }
 
@@ -420,6 +447,15 @@ export function parseTxListParams(sp: URLSearchParams): TxListQuery {
       s === "pending" || s === "confirmed" || s === "none",
   );
 
+  const sources = split("source").filter(
+    (s): s is "plaid" | "simplefin" | "copilot" =>
+      s === "plaid" || s === "simplefin" || s === "copilot",
+  );
+
+  const excludedModes = split("excluded").filter(
+    (s): s is "hide" | "only" => s === "hide" || s === "only",
+  );
+
   const tagIds = split("tag_id")
     .map(Number)
     .filter((n) => Number.isInteger(n));
@@ -442,6 +478,8 @@ export function parseTxListParams(sp: URLSearchParams): TxListQuery {
     amountMax: amountMax != null && amountMax !== "" ? Number(amountMax) : undefined,
     recurring: recurring.length ? recurring : undefined,
     duplicateStatuses: duplicateStatuses.length ? duplicateStatuses : undefined,
+    sources: sources.length ? sources : undefined,
+    excludedModes: excludedModes.length ? excludedModes : undefined,
     tagIds: tagIds.length ? tagIds : undefined,
   };
 }

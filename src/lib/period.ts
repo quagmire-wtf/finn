@@ -66,6 +66,25 @@ export function shiftYear(year: string, delta: number): string {
   return String(y + delta);
 }
 
+/** Shift a YYYY-MM-DD day by a signed number of local calendar days. */
+export function shiftDay(day: string, delta: number): string {
+  const [y, m, d] = day.split("-").map(Number);
+  if (![y, m, d].every((n) => Number.isFinite(n))) return day;
+  return localDayIso(new Date(y, m - 1, d + delta));
+}
+
+/** Move an inclusive date range by its own length. */
+export function shiftRange(
+  from: string,
+  to: string,
+  direction: -1 | 1,
+): { from: string; to: string } {
+  const lo = from <= to ? from : to;
+  const hi = from <= to ? to : from;
+  const step = direction * Math.max(1, daysInclusive(lo, hi));
+  return { from: shiftDay(lo, step), to: shiftDay(hi, step) };
+}
+
 /** Narrow a year to a month: current year → this month; otherwise January. */
 export function monthSeedFromYear(year: string, now = new Date()): string {
   if (year === String(now.getFullYear())) return monthKey(now);

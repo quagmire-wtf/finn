@@ -231,6 +231,28 @@ type ToolCallAcc = {
   arguments: string;
 };
 
+type CompletionUsage = {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  /** OpenRouter: credits (USD) charged for this request. */
+  cost?: number | null;
+  is_byok?: boolean;
+  cost_details?: { upstream_inference_cost?: number | null } | null;
+};
+
+function isOpenRouter(cfg: AiConfig) {
+  return cfg.provider === "openrouter" || /openrouter\.ai/i.test(cfg.baseUrl || "");
+}
+
+/** BYOK requests bill the upstream provider separately from OpenRouter's fee. */
+function usageCostUsd(usage?: CompletionUsage): number | null {
+  if (!usage || usage.cost == null) return null;
+  const cost = Number(usage.cost);
+  if (!Number.isFinite(cost)) return null;
+  const upstream = usage.is_byok ? Number(usage.cost_details?.upstream_inference_cost ?? 0) : 0;
+  return cost + (Number.isFinite(upstream) ? upstream : 0);
+}
+
 async function* streamOneCompletion(
   cfg: AiConfig,
   messages: ChatTurn[],
@@ -243,13 +265,13 @@ async function* streamOneCompletion(
       kind: "tool_calls";
       calls: ToolCallAcc[];
       finishReason: string | null;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: CompletionUsage;
       model?: string;
     }
   | {
       kind: "end";
       finishReason: string | null;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: CompletionUsage;
       model?: string;
     }
 > {
@@ -334,7 +356,7 @@ async function* streamOneCompletion(
   const decoder = new TextDecoder();
   let sseBuf = "";
   let finishReason: string | null = null;
-  let usage: { prompt_tokens?: number; completion_tokens?: number } | undefined;
+  let usage: CompletionUsage | undefined;
   let modelOut: string | undefined;
   const toolAcc = new Map<number, ToolCallAcc>();
 
@@ -354,7 +376,7 @@ async function* streamOneCompletion(
         if (data === "[DONE]") continue;
         let json: {
           model?: string;
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
+          usage?: CompletionUsage;
           choices?: {
             finish_reason?: string | null;
             delta?: {
@@ -448,6 +470,13 @@ export async function* streamAskAgent(
   let firstTokenAt: number | null = null;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
+  let costUsd: number | null = null;
+  const trackCost = isOpenRouter(cfg);
+  const addCost = (usage?: CompletionUsage) => {
+    if (!trackCost) return;
+    const c = usageCostUsd(usage);
+    if (c != null) costUsd = (costUsd || 0) + c;
+  };
   let model = cfg.model;
   const reasoningBlocks: string[] = [];
   let reasonBuf = "";
@@ -539,6 +568,7 @@ export async function* streamAskAgent(
           if (ev.usage?.completion_tokens != null) {
             outputTokens = (outputTokens || 0) + Number(ev.usage.completion_tokens);
           }
+          addCost(ev.usage);
 
           const assistantToolMsg: ChatTurn = {
             role: "assistant",
@@ -614,6 +644,7 @@ export async function* streamAskAgent(
           if (ev.usage?.completion_tokens != null) {
             outputTokens = (outputTokens || 0) + Number(ev.usage.completion_tokens);
           }
+          addCost(ev.usage);
         }
       }
 
@@ -632,6 +663,7 @@ export async function* streamAskAgent(
           endedAt,
           inputTokens,
           outputTokens,
+          costUsd,
           model,
         });
         yield {
@@ -669,6 +701,7 @@ export async function* streamAskAgent(
       endedAt,
       inputTokens,
       outputTokens,
+      costUsd,
       model,
     });
     yield {
@@ -704,6 +737,7 @@ export async function* streamAskAgent(
         endedAt,
         inputTokens,
         outputTokens,
+        costUsd,
         model,
       });
       yield {
@@ -732,6 +766,7 @@ function buildStats(opts: {
   endedAt: number;
   inputTokens: number | null;
   outputTokens: number | null;
+  costUsd?: number | null;
   model: string;
 }): AskTurnStats {
   const ttft =
@@ -752,6 +787,7 @@ function buildStats(opts: {
     input_tokens: opts.inputTokens,
     output_tokens: opts.outputTokens,
     tokens_per_second: tps,
+    ...(opts.costUsd != null ? { cost_usd: opts.costUsd } : {}),
     provider_model: opts.model,
   };
 }

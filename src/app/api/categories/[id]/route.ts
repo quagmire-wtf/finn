@@ -162,7 +162,7 @@ export async function GET(
 
   const transactions = db
     .prepare(
-      `SELECT t.id, t.date, t.title, t.amount, t.account, t.notes, t.category_id,
+      `SELECT t.id, t.date, t.title, t.amount, t.account, t.notes, t.external_id, t.category_id,
               t.posted_at, t.transacted_at, t.created_at, t.pending, t.parent_id,
               t.split_index,
               c.name AS category_name, c.icon AS category_icon
@@ -179,6 +179,7 @@ export async function GET(
     amount: number;
     account: string;
     notes: string;
+    external_id: string | null;
     category_id: number | null;
     category_name: string | null;
     category_icon: string | null;

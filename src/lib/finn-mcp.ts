@@ -1,5 +1,6 @@
 import { ledgerContext } from "@/lib/ai";
-import { getDb, type Account, type Category } from "@/lib/db";
+import { listMappedCreditCardDues } from "@/lib/card-liabilities";
+import { getDb, listAccountProviderLinks, type Account, type Category } from "@/lib/db";
 import { isMcpEnabled, mcpRequiresBearer, validateMcpBearer } from "@/lib/mcp-tokens";
 import { mcpSqlSchemaPayload, runMcpSql } from "@/lib/mcp-sql";
 import { loadProjectionPayload } from "@/lib/projections";
@@ -49,7 +50,9 @@ export const FINN_MCP_TOOLS: McpToolDef[] = [
       "• Default spend reports: COALESCE(c.excluded, 0) = 0 unless the user wants excluded categories.",
       "• JOINs: categories c ON c.id = t.category_id; accounts a ON a.name = t.account; tags via transaction_tags.",
       "• When returning individual transactions (not aggregates), include t.id, t.date, t.title, t.amount, t.account, t.category_id, and c.name AS category so the UI can tabulate and deep-link into Transactions.",
-      "• Allowed tables only (transactions, categories, accounts, tags, transaction_tags, budgets, recurrings, holdings, balance_snapshots). No writes/DDL/PRAGMA.",
+      "• Allowed tables only (transactions, categories, accounts, tags, transaction_tags, budgets, recurrings, holdings, balance_snapshots, account_provider_links). No writes/DDL/PRAGMA.",
+      "• Transaction feed: t.external_id prefix sf: SimpleFIN, plaid: Plaid, copilot: Copilot CSV.",
+      "• Credit card bill dates live on accounts (payment_due_date, statement_balance, minimum_payment) after Plaid Liabilities sync.",
       "IF UNSURE: call finn_sql_schema, then retry. On error, fix SQL and retry; do not stop mid-audit.",
     ].join("\n"),
     inputSchema: {
@@ -73,7 +76,7 @@ export const FINN_MCP_TOOLS: McpToolDef[] = [
     name: "finn_ledger_snapshot",
     description: [
       "Compact household ledger overview; preferred first call for most money questions.",
-      "WHEN TO CALL: Year or rolling-window totals; “where did I spend”; monthly spend/income; top categories; budgets/recurrings context; recent activity. Use this before inventing a finn_sql query.",
+      "WHEN TO CALL: Year or rolling-window totals; “where did I spend”; monthly spend/income; top categories; budgets/recurrings context; recent activity; mapped credit-card due dates. Use this before inventing a finn_sql query.",
       "ARGUMENTS (mutually exclusive preference):",
       "• year (string 'YYYY'): calendar-year summary with totals.spent, totals.income, totals.n, months[], spending_by_category[].",
       "• months (number, default 6, max 36): rolling window ending today. Ignored when year is set.",
@@ -101,10 +104,10 @@ export const FINN_MCP_TOOLS: McpToolDef[] = [
   {
     name: "finn_list_accounts",
     description: [
-      "List Finn accounts: id, nickname (name), bank_name, provider_name, account_type, balance, archived, color.",
-      "WHEN TO CALL: Resolve nicknames, check balances, filter queries by account, confirm which accounts exist. Call before assuming account names in finn_sql.",
+      "List Finn accounts: id, nickname (name), bank_name, provider_name, account_type, balance, archived, color, feed (simplefin/plaid/both/manual), Plaid mapping, and credit-card statement/due fields when present.",
+      "WHEN TO CALL: Resolve nicknames, check balances, filter queries by account, confirm which accounts exist, see which cards have Plaid mappings or upcoming due dates. Call before assuming account names in finn_sql.",
       "ARGUMENTS: include_archived (boolean, default false).",
-      "NOTE: Balances are current desk values; historical spend still comes from transactions via snapshot/sql.",
+      "NOTE: Balances are current desk values; historical spend still comes from transactions via snapshot/sql. Statement/due fields come from Plaid Liabilities on mapped credit cards.",
     ].join("\n"),
     inputSchema: {
       type: "object",
@@ -262,6 +265,7 @@ function yearLedgerSnapshot(year: string) {
       spent: Math.round(c.spent * 100) / 100,
       n: c.n,
     })),
+    card_dues: listMappedCreditCardDues(),
   };
 }
 
@@ -304,23 +308,43 @@ export function callFinnMcpTool(name: string, args: Record<string, unknown> = {}
     const rows = db
       .prepare(
         includeArchived
-          ? `SELECT id, name, bank_name, provider_name, account_type, balance, archived, color
+          ? `SELECT id, name, bank_name, provider_name, account_type, balance, archived, color,
+                    external_id, statement_balance, statement_date, payment_due_date, minimum_payment,
+                    last_payment_amount, last_payment_date, liability_overdue
              FROM accounts ORDER BY sort, name`
-          : `SELECT id, name, bank_name, provider_name, account_type, balance, archived, color
+          : `SELECT id, name, bank_name, provider_name, account_type, balance, archived, color,
+                    external_id, statement_balance, statement_date, payment_due_date, minimum_payment,
+                    last_payment_amount, last_payment_date, liability_overdue
              FROM accounts WHERE COALESCE(archived, 0) = 0 ORDER BY sort, name`,
       )
       .all() as Account[];
+    const plaidMapped = new Set(listAccountProviderLinks("plaid").map((row) => row.account_id));
     return {
-      accounts: rows.map((a) => ({
-        id: a.id,
-        name: a.name,
-        bank_name: a.bank_name,
-        provider_name: a.provider_name,
-        account_type: a.account_type,
-        balance: a.balance,
-        archived: !!a.archived,
-        color: a.color,
-      })),
+      accounts: rows.map((a) => {
+        const simplefin = String(a.external_id || "").startsWith("sf:");
+        const plaidOnly = String(a.external_id || "").startsWith("plaid:");
+        const plaid = plaidMapped.has(a.id) || plaidOnly;
+        return {
+          id: a.id,
+          name: a.name,
+          bank_name: a.bank_name,
+          provider_name: a.provider_name,
+          account_type: a.account_type,
+          balance: a.balance,
+          archived: !!a.archived,
+          color: a.color,
+          feed: simplefin && plaid ? "both" : simplefin ? "simplefin" : plaid ? "plaid" : "manual",
+          plaid_mapped: plaid,
+          statement_balance: a.statement_balance ?? null,
+          statement_date: a.statement_date ?? null,
+          payment_due_date: a.payment_due_date ?? null,
+          minimum_payment: a.minimum_payment ?? null,
+          last_payment_amount: a.last_payment_amount ?? null,
+          last_payment_date: a.last_payment_date ?? null,
+          liability_overdue: !!a.liability_overdue,
+        };
+      }),
+      card_dues: listMappedCreditCardDues(),
     };
   }
 

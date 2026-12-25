@@ -7,6 +7,7 @@ import {
   destroySession,
   getRequestSession,
   readSessionIdFromCookies,
+  sessionCookieOptions,
   sessionStatusPayload,
   touchSession,
 } from "@/lib/session";
@@ -28,22 +29,12 @@ import {
 
 export const runtime = "nodejs";
 
-function setSessionCookie(res: NextResponse, id: string) {
-  res.cookies.set(SESSION_COOKIE, id, {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    secure: process.env.NODE_ENV === "production",
-  });
+function setSessionCookie(req: NextRequest, res: NextResponse, id: string) {
+  res.cookies.set(SESSION_COOKIE, id, sessionCookieOptions(req));
 }
 
-function clearSessionCookie(res: NextResponse) {
-  res.cookies.set(SESSION_COOKIE, "", {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: 0,
-  });
+function clearSessionCookie(req: NextRequest, res: NextResponse) {
+  res.cookies.set(SESSION_COOKIE, "", sessionCookieOptions(req, { maxAge: 0 }));
 }
 
 export async function GET() {
@@ -87,7 +78,7 @@ export async function POST(req: NextRequest) {
     destroySession(id);
     setRequestDek(null);
     const res = NextResponse.json({ ok: true, unlocked: false });
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     return res;
   }
 
@@ -96,7 +87,7 @@ export async function POST(req: NextRequest) {
     const rec = id ? touchSession(id) : null;
     if (!rec) {
       const res = NextResponse.json({ unlocked: false }, { status: 401 });
-      clearSessionCookie(res);
+      clearSessionCookie(req, res);
       return res;
     }
     return NextResponse.json(sessionStatusPayload(rec));
@@ -109,7 +100,7 @@ export async function POST(req: NextRequest) {
 
   if (action === "begin-passkey") {
     try {
-      const began = await beginAuthentication();
+      const began = await beginAuthentication(req);
       return NextResponse.json(began);
     } catch (e) {
       return NextResponse.json({ error: String((e as Error).message || e) }, { status: 400 });
@@ -118,7 +109,7 @@ export async function POST(req: NextRequest) {
 
   if (action === "unlock-passkey") {
     try {
-      const auth = await finishAuthentication(body.response as never);
+      const auth = await finishAuthentication(body.response as never, req);
       const prf = decodeClientPrfFirst(body.prfFirst);
       if (!prf) {
         return NextResponse.json(
@@ -135,7 +126,7 @@ export async function POST(req: NextRequest) {
       setRequestDek(dek);
       setBackgroundDek(dek);
       const res = NextResponse.json({ ok: true, unlocked: true, autoLockMinutes: getAutoLockMinutes() });
-      setSessionCookie(res, id);
+      setSessionCookie(req, res, id);
       return res;
     } catch (e) {
       return NextResponse.json({ error: String((e as Error).message || e) }, { status: 401 });
@@ -149,7 +140,7 @@ export async function POST(req: NextRequest) {
       setRequestDek(dek);
       setBackgroundDek(dek);
       const res = NextResponse.json({ ok: true, unlocked: true, autoLockMinutes: getAutoLockMinutes() });
-      setSessionCookie(res, id);
+      setSessionCookie(req, res, id);
       return res;
     } catch (e) {
       return NextResponse.json({ error: String((e as Error).message || e) }, { status: 401 });
@@ -163,7 +154,7 @@ export async function POST(req: NextRequest) {
       setRequestDek(dek);
       setBackgroundDek(dek);
       const res = NextResponse.json({ ok: true, unlocked: true, autoLockMinutes: getAutoLockMinutes() });
-      setSessionCookie(res, id);
+      setSessionCookie(req, res, id);
       return res;
     } catch (e) {
       return NextResponse.json({ error: String((e as Error).message || e) }, { status: 401 });

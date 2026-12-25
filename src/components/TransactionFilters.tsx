@@ -19,6 +19,7 @@ import {
   Filter,
   Hash,
   ListFilter,
+  RefreshCw,
   Repeat,
   Sparkles,
   StickyNote,
@@ -26,6 +27,7 @@ import {
   Wallet,
   ArrowDownUp,
   CircleDollarSign,
+  EyeOff,
   X,
   ChevronDown,
   ChevronRight,
@@ -66,7 +68,9 @@ export type FilterKind =
   | "notes"
   | "amount"
   | "recurring"
-  | "duplicate";
+  | "duplicate"
+  | "source"
+  | "excluded";
 
 export type TxFilter = {
   id: string;
@@ -100,6 +104,8 @@ const KIND_META: Record<
   amount: { label: "Amount", icon: CircleDollarSign },
   recurring: { label: "Recurring", icon: Repeat },
   duplicate: { label: "Duplicate", icon: Sparkles },
+  source: { label: "Sync", icon: RefreshCw },
+  excluded: { label: "Excluded", icon: EyeOff },
 };
 const FILTER_MENU_KINDS: FilterKind[] = [
   "account",
@@ -111,6 +117,8 @@ const FILTER_MENU_KINDS: FilterKind[] = [
   "amount",
   "recurring",
   "duplicate",
+  "source",
+  "excluded",
 ];
 
 const TYPE_OPTIONS = [
@@ -138,6 +146,19 @@ const DUPLICATE_OPTIONS = [
   { value: "pending", label: "Possible duplicate" },
   { value: "confirmed", label: "AI confirmed" },
   { value: "none", label: "Not flagged" },
+];
+
+const SOURCE_OPTIONS = [
+  { value: "plaid", label: "Plaid" },
+  { value: "simplefin", label: "SimpleFIN" },
+  { value: "copilot", label: "Copilot" },
+];
+
+const SOURCE_VALUES = new Set(SOURCE_OPTIONS.map((o) => o.value));
+
+const EXCLUDED_OPTIONS = [
+  { value: "hide", label: "Hide excluded" },
+  { value: "only", label: "Only excluded" },
 ];
 
 const DATE_PRESETS = [
@@ -267,6 +288,23 @@ function chipLabel(f: TxFilter, cats: Cat[], accounts: Account[], tags: TagOpt[]
     if (labels.length > 1) return `${labels.length} duplicate statuses`;
     return meta.label;
   }
+  if (f.kind === "source") {
+    const labels = f.values
+      .map((v) => SOURCE_OPTIONS.find((o) => o.value === v)?.label || v)
+      .filter(Boolean);
+    if (labels.length === SOURCE_OPTIONS.length) return "All sync sources";
+    if (labels.length === 1) return labels[0]!;
+    if (labels.length > 1) return labels.join(", ");
+    return meta.label;
+  }
+  if (f.kind === "excluded") {
+    const labels = f.values
+      .map((v) => EXCLUDED_OPTIONS.find((o) => o.value === v)?.label || v)
+      .filter(Boolean);
+    if (labels.length === 1) return labels[0]!;
+    if (labels.length > 1) return "Excluded";
+    return meta.label;
+  }
   return meta.label;
 }
 
@@ -278,7 +316,9 @@ function draftComplete(d: TxFilter): boolean {
     d.kind === "type" ||
     d.kind === "direction" ||
     d.kind === "notes" ||
-    d.kind === "duplicate"
+    d.kind === "duplicate" ||
+    d.kind === "source" ||
+    d.kind === "excluded"
   ) {
     return d.values.length > 0;
   }
@@ -576,6 +616,7 @@ export function matchFilters(
     tags?: { id: number }[];
     possible_duplicate?: boolean;
     duplicate_confirmed?: boolean;
+    external_id?: string | null;
   },
   filters: TxFilter[],
   recurringTitles: Set<string>,
@@ -659,6 +700,24 @@ export function matchFilters(
         (f.values.includes("none") && none);
       if (!hit) return false;
     }
+    if (f.kind === "source") {
+      const id = String(t.external_id || "").trim();
+      const source = id.startsWith("sf:")
+        ? "simplefin"
+        : id.startsWith("plaid:")
+          ? "plaid"
+          : id.startsWith("copilot:")
+            ? "copilot"
+            : "";
+      if (!source || !f.values.includes(source)) return false;
+    }
+    if (f.kind === "excluded") {
+      const hide = f.values.includes("hide");
+      const only = f.values.includes("only");
+      const excluded = !!cats.find((c) => c.id === t.category_id)?.excluded;
+      if (hide && !only && excluded) return false;
+      if (only && !hide && !excluded) return false;
+    }
   }
   return true;
 }
@@ -716,6 +775,8 @@ export function filtersToQueryParams(
   const notes: string[] = [];
   const recurrings: string[] = [];
   const duplicates: string[] = [];
+  const sources: string[] = [];
+  const excludedModes: string[] = [];
 
   for (const f of filters) {
     if (f.kind === "account") accounts.push(...f.values);
@@ -726,6 +787,10 @@ export function filtersToQueryParams(
     if (f.kind === "notes") notes.push(...f.values);
     if (f.kind === "recurring") recurrings.push(...f.values);
     if (f.kind === "duplicate") duplicates.push(...f.values);
+    if (f.kind === "source") sources.push(...f.values.filter((v) => SOURCE_VALUES.has(v)));
+    if (f.kind === "excluded") {
+      excludedModes.push(...f.values.filter((v) => v === "hide" || v === "only"));
+    }
     if (f.kind === "date") {
       if (f.dateFrom) sp.set("date_from", f.dateFrom);
       if (f.dateTo) sp.set("date_to", f.dateTo);
@@ -749,6 +814,8 @@ export function filtersToQueryParams(
     );
   }
   if (duplicates.length) sp.set("duplicate", [...new Set(duplicates)].join(","));
+  if (sources.length) sp.set("source", [...new Set(sources)].join(","));
+  if (excludedModes.length) sp.set("excluded", [...new Set(excludedModes)].join(","));
   return sp;
 }
 
@@ -857,6 +924,16 @@ export function filtersFromQueryParams(sp: URLSearchParams): TxFilter[] {
     filters.push({ id: "url-duplicate", kind: "duplicate", values: duplicates });
   }
 
+  const sources = splitCsv(sp.get("source")).filter((v) => SOURCE_VALUES.has(v));
+  if (sources.length) {
+    filters.push({ id: "url-source", kind: "source", values: sources });
+  }
+
+  const excludedModes = splitCsv(sp.get("excluded")).filter((v) => v === "hide" || v === "only");
+  if (excludedModes.length) {
+    filters.push({ id: "url-excluded", kind: "excluded", values: excludedModes });
+  }
+
   return filters;
 }
 
@@ -949,6 +1026,22 @@ export function TransactionFilters({
         id: uid(),
         kind,
         values: DUPLICATE_OPTIONS.map((o) => o.value),
+      });
+      return;
+    }
+    if (kind === "source") {
+      setDraft({
+        id: uid(),
+        kind,
+        values: SOURCE_OPTIONS.map((o) => o.value),
+      });
+      return;
+    }
+    if (kind === "excluded") {
+      setDraft({
+        id: uid(),
+        kind,
+        values: EXCLUDED_OPTIONS.map((o) => o.value),
       });
       return;
     }
@@ -1537,6 +1630,28 @@ export function TransactionFilters({
                       onCheckedChange={() => toggleValue(o.value)}
                     />
                     <span className="flex-1 whitespace-nowrap">{o.label}</span>
+                  </label>
+                ))}
+
+              {draft.kind === "source" &&
+                SOURCE_OPTIONS.map((o) => (
+                  <label key={o.value} className={filterPanelOption}>
+                    <Checkbox
+                      checked={draft.values.includes(o.value)}
+                      onCheckedChange={() => toggleValue(o.value)}
+                    />
+                    <span>{o.label}</span>
+                  </label>
+                ))}
+
+              {draft.kind === "excluded" &&
+                EXCLUDED_OPTIONS.map((o) => (
+                  <label key={o.value} className={filterPanelOption}>
+                    <Checkbox
+                      checked={draft.values.includes(o.value)}
+                      onCheckedChange={() => toggleValue(o.value)}
+                    />
+                    <span>{o.label}</span>
                   </label>
                 ))}
             </div>

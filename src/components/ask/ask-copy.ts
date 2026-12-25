@@ -1,6 +1,8 @@
 import {
   formatAskStatsLine,
+  formatUsdCost,
   parseAskMessageMeta,
+  sumAskChatCost,
   type AskMessageMeta,
 } from "@/lib/ask-types";
 
@@ -87,11 +89,12 @@ export function chatToMarkdown(
   messages: CopyableMsg[],
   title = "Ask Finn",
 ): string {
-  const body = messages
-    .filter((m) => m.role === "user" || m.role === "assistant")
-    .map(messageToMarkdown)
-    .join("\n");
-  return `# ${title}\n\n${body}`.trim() + "\n";
+  const turns = messages.filter((m) => m.role === "user" || m.role === "assistant");
+  const body = turns.map(messageToMarkdown).join("\n");
+  const cost = sumAskChatCost(turns.filter((m) => m.role === "assistant").map((m) => m.meta));
+  const costLine =
+    cost.rounds >= 2 ? `Total cost: ${formatUsdCost(cost.total)} (${cost.rounds} rounds)\n\n` : "";
+  return `# ${title}\n\n${costLine}${body}`.trim() + "\n";
 }
 
 export async function copyText(text: string): Promise<boolean> {

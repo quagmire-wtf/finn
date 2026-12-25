@@ -3,6 +3,8 @@ import { getDb, getSetting, setSetting } from "./db";
 
 const VAULT_META_KEY = "vault_meta";
 const VAULT_SFIN_KEY = "vault_simplefin_access_url";
+const VAULT_PLAID_SECRET_KEY = "vault_plaid_secret";
+const VAULT_PLAID_TOKENS_KEY = "vault_plaid_access_tokens";
 const AUTO_LOCK_KEY = "pref_auto_lock_minutes";
 
 /** One registered WebAuthn credential that can unlock (when PRF-enabled). */
@@ -637,11 +639,48 @@ export function loadEncryptedSimplefinUrl(dek: Buffer): string {
   }
 }
 
+function saveEncryptedVaultValue(dek: Buffer, key: string, plaintext: string) {
+  const box = encryptSecret(dek, plaintext);
+  setSetting(key, JSON.stringify(box));
+}
+
+function loadEncryptedVaultValue(dek: Buffer, key: string): string {
+  const raw = getSetting(key, "");
+  if (!raw) return "";
+  try {
+    const box = JSON.parse(raw) as SecretBox;
+    if (!box?.iv || !box?.tag || !box?.ct) return "";
+    return decryptSecret(dek, box);
+  } catch {
+    return "";
+  }
+}
+
+export function saveEncryptedPlaidSecret(dek: Buffer, secret: string) {
+  saveEncryptedVaultValue(dek, VAULT_PLAID_SECRET_KEY, secret.trim());
+  setSetting("plaid_secret", "");
+}
+
+export function loadEncryptedPlaidSecret(dek: Buffer): string {
+  return loadEncryptedVaultValue(dek, VAULT_PLAID_SECRET_KEY);
+}
+
+export function saveEncryptedPlaidTokens(dek: Buffer, tokensJson: string) {
+  saveEncryptedVaultValue(dek, VAULT_PLAID_TOKENS_KEY, tokensJson);
+  setSetting("plaid_access_tokens", "");
+}
+
+export function loadEncryptedPlaidTokens(dek: Buffer): string {
+  return loadEncryptedVaultValue(dek, VAULT_PLAID_TOKENS_KEY);
+}
+
 export function clearVaultSecrets() {
   const db = getDb();
-  db.prepare("DELETE FROM settings WHERE key IN (?, ?, ?)").run(
+  db.prepare("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?)").run(
     VAULT_META_KEY,
     VAULT_SFIN_KEY,
+    VAULT_PLAID_SECRET_KEY,
+    VAULT_PLAID_TOKENS_KEY,
     AUTO_LOCK_KEY,
   );
 }

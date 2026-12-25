@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
+import { inferAccountType } from "@/lib/account-types";
 import { completeJsonChat, loadDuplicateDetectSystemPrompt } from "@/lib/ai";
 import { getDb, getSetting, setSetting } from "@/lib/db";
+import { assetCodesConflict } from "@/lib/tx-asset";
 
 /** Same fingerprint used by Copilot import content dedupe (exact). */
 export function txContentDedupeKey(input: {
@@ -29,12 +31,14 @@ export type DuplicateTxMember = {
   amount: number;
   account: string;
   notes: string;
+  feed_memo: string;
+  asset_code: string;
   external_id: string | null;
   created_at: number;
   pending: number;
   category_id: number | null;
   category_name: string | null;
-  source: "copilot" | "simplefin" | "other";
+  source: "copilot" | "simplefin" | "plaid" | "other";
   isKeeper: boolean;
 };
 
@@ -64,6 +68,9 @@ export type DedupeScanRow = {
   amount: number;
   account: string;
   notes: string;
+  feed_memo: string;
+  asset_code: string;
+  account_type: string;
   external_id: string | null;
   created_at: number;
   pending: number;
@@ -91,7 +98,7 @@ export type FindingRow = {
   ai_model: string | null;
 };
 
-/** Same/adjacent-day window for Copilot↔SimpleFIN amount matches (posted-date drift). */
+/** Same/adjacent-day window for cross-source amount matches (posted-date drift). */
 const DATE_SLACK_DAYS = 1;
 /** AI verifies this many groups per batch; callers loop until the pending queue is empty. */
 const AI_VERIFY_CAP = 100;
@@ -153,19 +160,90 @@ function sourceFromExternalId(externalId: string | null | undefined): DuplicateT
   const id = String(externalId || "");
   if (id.startsWith("copilot:")) return "copilot";
   if (id.startsWith("sf:")) return "simplefin";
+  if (id.startsWith("plaid:")) return "plaid";
   return "other";
+}
+
+function rowAccountType(row: { account: string; account_type?: string | null }) {
+  const stored = String(row.account_type || "").trim();
+  if (stored) return stored;
+  return inferAccountType(row.account);
+}
+
+function isInvestmentIncomeTitle(title: string) {
+  const n = normalizeDedupeTitle(title);
+  return /\b(stock lending|securities lending|dividend|reinvestment)\b/.test(n);
+}
+
+function isInvestmentActivityRow(row: {
+  account: string;
+  account_type?: string | null;
+  original_title?: string;
+  title?: string;
+}) {
+  if (rowAccountType(row) === "investment") return true;
+  return isInvestmentIncomeTitle(row.original_title || row.title || "");
+}
+
+function isPostedProviderFeedRow(row: {
+  external_id: string | null;
+  pending: number;
+}) {
+  const source = sourceFromExternalId(row.external_id);
+  if (source !== "simplefin" && source !== "plaid") return false;
+  if (row.pending) return false;
+  return Boolean(String(row.external_id || "").trim());
+}
+
+/** Posted SimpleFIN/Plaid rows with different provider ids are separate feed events. */
+function distinctSameSourcePostedFeedPair(
+  a: { external_id: string | null; pending: number },
+  b: { external_id: string | null; pending: number },
+) {
+  if (!isPostedProviderFeedRow(a) || !isPostedProviderFeedRow(b)) return false;
+  if (sourceFromExternalId(a.external_id) !== sourceFromExternalId(b.external_id)) return false;
+  return String(a.external_id).trim() !== String(b.external_id).trim();
+}
+
+/**
+ * Brokerage income often posts one tiny credit per holding with no ticker on the feed.
+ * Distinct SimpleFIN/Plaid ids on those rows are separate positions, not re-imports.
+ */
+export function isDistinctInvestmentFeedGroup(
+  members: {
+    account: string;
+    account_type?: string | null;
+    original_title?: string;
+    title?: string;
+    external_id: string | null;
+    pending: number;
+  }[],
+) {
+  if (members.length < 2) return false;
+  if (!members.every((m) => isPostedProviderFeedRow(m))) return false;
+  const sources = new Set(members.map((m) => sourceFromExternalId(m.external_id)));
+  if (sources.size !== 1) return false;
+  const ids = members.map((m) => String(m.external_id || "").trim());
+  if (new Set(ids).size !== ids.length) return false;
+  return members.every((m) => isInvestmentActivityRow(m));
+}
+
+function sourceRank(source: DuplicateTxMember["source"]) {
+  if (source === "simplefin") return 0;
+  if (source === "copilot") return 1;
+  if (source === "plaid") return 2;
+  return 3;
 }
 
 function isCrossImport(
   a: DuplicateTxMember["source"] | ReturnType<typeof sourceFromExternalId>,
   b: DuplicateTxMember["source"] | ReturnType<typeof sourceFromExternalId>,
 ) {
-  return (
-    (a === "simplefin" && b === "copilot") || (a === "copilot" && b === "simplefin")
-  );
+  const feed = new Set(["simplefin", "copilot", "plaid"]);
+  return a !== b && feed.has(a) && feed.has(b);
 }
 
-/** Normalize merchant strings so Copilot vs SimpleFIN titles can collide. */
+/** Normalize merchant strings so Copilot, SimpleFIN, and Plaid titles can collide. */
 export function normalizeDedupeTitle(title: string): string {
   return String(title || "")
     .toLowerCase()
@@ -316,6 +394,9 @@ function loadDedupeRows(): DedupeRow[] {
          t.amount,
          t.account,
          COALESCE(t.notes, '') AS notes,
+         COALESCE(t.feed_memo, '') AS feed_memo,
+         COALESCE(t.asset_code, '') AS asset_code,
+         COALESCE(a.account_type, '') AS account_type,
          t.external_id,
          t.created_at,
          COALESCE(t.pending, 0) AS pending,
@@ -323,6 +404,7 @@ function loadDedupeRows(): DedupeRow[] {
          c.name AS category_name
        FROM ledger.transactions t
        LEFT JOIN categories c ON c.id = t.category_id
+       LEFT JOIN accounts a ON a.name = t.account
        WHERE t.parent_id IS NULL
          AND t.deleted_at IS NULL
        ORDER BY t.date DESC, t.id ASC`,
@@ -338,12 +420,19 @@ function sameDayLooseMatch(a: DedupeRow, b: DedupeRow): boolean {
     return false;
   }
   if (!notesLooselyMatch(a.notes, b.notes)) return false;
+  if (assetCodesConflict(a.asset_code, b.asset_code)) return false;
+  if (
+    distinctSameSourcePostedFeedPair(a, b) &&
+    (isInvestmentActivityRow(a) || isInvestmentActivityRow(b))
+  ) {
+    return false;
+  }
   return true;
 }
 
 /**
- * Copilot↔SimpleFIN candidates in a ±1 day window: account + amount + notes only.
- * Title is intentionally ignored so bank vs Copilot wording still surfaces in Pass 1.
+ * Cross-source candidates in a ±1 day window: account + amount + notes only.
+ * Title is intentionally ignored so bank vs Copilot/Plaid wording still surfaces in Pass 1.
  */
 function crossImportWindowMatch(a: DedupeRow, b: DedupeRow): boolean {
   if (a.account.trim() !== b.account.trim()) return false;
@@ -354,6 +443,7 @@ function crossImportWindowMatch(a: DedupeRow, b: DedupeRow): boolean {
   const sb = sourceFromExternalId(b.external_id);
   if (!isCrossImport(sa, sb)) return false;
   if (!notesLooselyMatch(a.notes, b.notes)) return false;
+  if (assetCodesConflict(a.asset_code, b.asset_code)) return false;
   return true;
 }
 
@@ -373,15 +463,24 @@ function fingerprintForMembers(members: DuplicateTxMember[]): string {
         String(m.amount),
         m.account,
         m.notes,
+        m.feed_memo,
+        m.asset_code,
+        m.external_id || "",
       ].join("\u0001"),
     );
   return hashKey(parts.join("\u0002"));
 }
 
 function rowsToGroup(sorted: DedupeRow[]): DuplicateGroup {
-  const keepId = sorted[0]!.id;
-  const keeper = sorted[0]!;
-  const members: DuplicateTxMember[] = sorted.map((m) => ({
+  const ranked = sorted.slice().sort((a, b) => {
+    const rank =
+      sourceRank(sourceFromExternalId(a.external_id)) -
+      sourceRank(sourceFromExternalId(b.external_id));
+    return rank || a.id - b.id;
+  });
+  const keepId = ranked[0]!.id;
+  const keeper = ranked[0]!;
+  const members: DuplicateTxMember[] = ranked.map((m) => ({
     id: m.id,
     date: m.date,
     title: m.title,
@@ -389,6 +488,8 @@ function rowsToGroup(sorted: DedupeRow[]): DuplicateGroup {
     amount: m.amount,
     account: m.account,
     notes: m.notes,
+    feed_memo: m.feed_memo || "",
+    asset_code: m.asset_code || "",
     external_id: m.external_id,
     created_at: m.created_at,
     pending: m.pending,
@@ -477,6 +578,7 @@ export function findDuplicateGroupsFromRows(
       .filter(Boolean)
       .sort((a, b) => a.id - b.id);
     if (sorted.length < 2) continue;
+    if (isDistinctInvestmentFeedGroup(sorted)) continue;
     allGroups.push(rowsToGroup(sorted));
   }
 
@@ -700,6 +802,9 @@ function hydrateGroupsFromFindings(
              t.amount,
              t.account,
              COALESCE(t.notes, '') AS notes,
+             COALESCE(t.feed_memo, '') AS feed_memo,
+             COALESCE(t.asset_code, '') AS asset_code,
+             COALESCE(a.account_type, '') AS account_type,
              t.external_id,
              t.created_at,
              COALESCE(t.pending, 0) AS pending,
@@ -707,6 +812,7 @@ function hydrateGroupsFromFindings(
              c.name AS category_name
            FROM ledger.transactions t
            LEFT JOIN categories c ON c.id = t.category_id
+           LEFT JOIN accounts a ON a.name = t.account
            WHERE t.id IN (${placeholders})
              AND t.parent_id IS NULL
              AND t.deleted_at IS NULL`,
@@ -752,8 +858,140 @@ function hydrateGroupsFromFindings(
   };
 }
 
+/**
+ * Drop already-flagged groups whose members now carry different holdings asset codes.
+ * Those rows are separate positions, even if an earlier AI pass confirmed them.
+ */
+export function dropFindingsWithConflictingAssetCodes(): number {
+  const db = getDb();
+  const findings = loadFindingRows();
+  if (!findings.length) return 0;
+
+  const allIds = new Set<number>();
+  const parsed = findings.map((f) => {
+    const ids = parseMemberIds(f.member_ids);
+    for (const id of ids) allIds.add(id);
+    return { finding: f, ids };
+  });
+
+  const codes = new Map<number, string>();
+  const idList = [...allIds];
+  const chunk = 400;
+  for (let i = 0; i < idList.length; i += chunk) {
+    const slice = idList.slice(i, i + chunk);
+    const placeholders = slice.map(() => "?").join(",");
+    const rows = db
+      .prepare(
+        `SELECT id, COALESCE(asset_code, '') AS asset_code
+         FROM ledger.transactions
+         WHERE id IN (${placeholders})
+           AND deleted_at IS NULL`,
+      )
+      .all(...slice) as { id: number; asset_code: string }[];
+    for (const row of rows) codes.set(row.id, row.asset_code);
+  }
+
+  const del = db.prepare("DELETE FROM ledger.duplicate_findings WHERE id = ?");
+  let removed = 0;
+  for (const { finding, ids } of parsed) {
+    const present = ids.map((id) => codes.get(id) || "").filter((code) => code.trim());
+    const unique = new Set(present.map((code) => code.trim().toUpperCase()));
+    if (unique.size < 2) continue;
+    del.run(finding.id);
+    removed += 1;
+  }
+
+  if (removed) {
+    invalidatePossibleDuplicateCache();
+    refreshHintCacheFromFindings();
+  }
+  return removed;
+}
+
+/**
+ * Drop already-flagged investment groups whose members are distinct posted
+ * SimpleFIN/Plaid events. Brokerage feeds often omit the holdings ticker.
+ */
+export function dropFindingsForDistinctInvestmentFeedIds(): number {
+  const db = getDb();
+  const findings = loadFindingRows();
+  if (!findings.length) return 0;
+
+  const allIds = new Set<number>();
+  const parsed = findings.map((f) => {
+    const ids = parseMemberIds(f.member_ids);
+    for (const id of ids) allIds.add(id);
+    return { finding: f, ids };
+  });
+
+  const byId = new Map<
+    number,
+    {
+      account: string;
+      account_type: string;
+      original_title: string;
+      title: string;
+      external_id: string | null;
+      pending: number;
+    }
+  >();
+  const idList = [...allIds];
+  const chunk = 400;
+  for (let i = 0; i < idList.length; i += chunk) {
+    const slice = idList.slice(i, i + chunk);
+    const placeholders = slice.map(() => "?").join(",");
+    const rows = db
+      .prepare(
+        `SELECT
+           t.id,
+           t.account,
+           COALESCE(a.account_type, '') AS account_type,
+           COALESCE(NULLIF(trim(t.original_title), ''), t.title) AS original_title,
+           t.title,
+           t.external_id,
+           COALESCE(t.pending, 0) AS pending
+         FROM ledger.transactions t
+         LEFT JOIN accounts a ON a.name = t.account
+         WHERE t.id IN (${placeholders})
+           AND t.deleted_at IS NULL`,
+      )
+      .all(...slice) as {
+      id: number;
+      account: string;
+      account_type: string;
+      original_title: string;
+      title: string;
+      external_id: string | null;
+      pending: number;
+    }[];
+    for (const row of rows) byId.set(row.id, row);
+  }
+
+  const del = db.prepare("DELETE FROM ledger.duplicate_findings WHERE id = ?");
+  let removed = 0;
+  for (const { finding, ids } of parsed) {
+    const members = ids.map((id) => byId.get(id)).filter((row) => !!row);
+    if (members.length < 2) continue;
+    if (!isDistinctInvestmentFeedGroup(members)) continue;
+    del.run(finding.id);
+    removed += 1;
+  }
+
+  if (removed) {
+    invalidatePossibleDuplicateCache();
+    refreshHintCacheFromFindings();
+  }
+  return removed;
+}
+
+/** Drop findings that later evidence shows are not duplicates. */
+export function dropStaleDuplicateFindings(): number {
+  return dropFindingsWithConflictingAssetCodes() + dropFindingsForDistinctInvestmentFeedIds();
+}
+
 /** Load persisted findings as UI groups (no rescan). */
 export function listPersistedDuplicateGroups(limitGroups = 500) {
+  dropStaleDuplicateFindings();
   return hydrateGroupsFromFindings(loadFindingRows(), limitGroups);
 }
 
@@ -777,6 +1015,7 @@ export function loadDuplicateHintSets(): {
   possible: Set<number>;
   confirmed: Set<number>;
 } {
+  dropStaleDuplicateFindings();
   if (hintCache && Date.now() - hintCache.at < 60_000) {
     return { possible: hintCache.possible, confirmed: hintCache.confirmed };
   }
@@ -880,12 +1119,17 @@ export async function verifyFindingWithAi(group: DuplicateGroup): Promise<{
       amount: Math.round(m.amount * 100) / 100,
       account: m.account,
       notes: (m.notes || "").slice(0, 160),
+      feed_memo: (m.feed_memo || "").slice(0, 160),
+      asset_code: (m.asset_code || "").trim() || null,
+      feed_id: m.external_id || null,
       source: m.source,
       pending: !!m.pending,
     })),
   };
 
-  const system = loadDuplicateDetectSystemPrompt();
+  const system = `${loadDuplicateDetectSystemPrompt()}
+If asset_code values are present and differ, duplicate must be false. Each holdings asset code is a separate position.
+If feed_id values differ and every row is a posted SimpleFIN or Plaid investment credit, duplicate must be false. Brokerage feeds often omit the ticker on stock lending and similar per-holding credits.`;
 
   const { parsed, model } = await completeJsonChat({
     system,
@@ -935,6 +1179,7 @@ export async function runDuplicateRescan(opts?: {
 
   const loose = findDuplicateGroups(10_000);
   reconcileLooseFindings(loose.groups);
+  dropStaleDuplicateFindings();
 
   let aiChecked = 0;
   let aiConfirmed = 0;

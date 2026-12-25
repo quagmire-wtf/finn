@@ -41,6 +41,17 @@ import { useResizableDetailPanel } from "@/lib/use-resizable-detail-panel";
 import { useEscapeToClose } from "@/lib/use-escape-to-close";
 import { cn } from "@/lib/utils";
 
+type CardDue = {
+  account_id: number;
+  name: string;
+  payment_due_date: string | null;
+  statement_date: string | null;
+  statement_balance: number | null;
+  minimum_payment: number | null;
+  overdue: boolean;
+  paid: boolean;
+};
+
 type ViewMode = "list" | "calendar";
 const VIEW_STORE = "recurrings.view";
 const DETAIL_WIDTH_KEY = "finn.recurringDetailWidth";
@@ -69,6 +80,7 @@ type HistoryTx = {
   amount: number;
   account: string;
   notes: string;
+  external_id?: string | null;
   category_id: number | null;
   category_name: string | null;
   category_icon: string | null;
@@ -183,6 +195,7 @@ function readStoredView(): ViewMode {
 export default function RecurringsPage() {
   const { dateFormat } = useTheme();
   const [rows, setRows] = useState<Recurring[]>([]);
+  const [cardDues, setCardDues] = useState<CardDue[]>([]);
   const [summary, setSummary] = useState({ leftToPay: 0, paidSoFar: 0 });
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [checked, setChecked] = useState<Record<number, boolean>>({});
@@ -241,6 +254,7 @@ export default function RecurringsPage() {
         fetch("/api/settings").then((x) => x.json()).catch(() => ({})),
       ]);
       setRows(r.recurrings || []);
+      setCardDues(Array.isArray(r.cardDues) ? r.cardDues : []);
       setSummary(r.summary || { leftToPay: 0, paidSoFar: 0 });
       setAccounts(a.accounts || []);
       setCats(c.categories || []);
@@ -860,6 +874,59 @@ export default function RecurringsPage() {
                   </div>
                 ) : (
                   <>
+                    {cardDues.length > 0 ? (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsed((c) => ({ ...c, card_dues: !c.card_dues }))
+                          }
+                          className="sticky top-0 z-10 flex w-full items-center gap-2 bg-background/95 px-5 py-2.5 text-left text-sm font-medium backdrop-blur"
+                        >
+                          <ChevronDown
+                            className={cn(
+                              "size-4 text-muted-foreground transition-transform",
+                              collapsed.card_dues && "-rotate-90",
+                            )}
+                          />
+                          Card payments
+                          <span className="text-muted-foreground">({cardDues.length})</span>
+                        </button>
+                        {!collapsed.card_dues &&
+                          cardDues.map((due) => (
+                            <div
+                              key={`card-${due.account_id}`}
+                              className="finn-table-row flex w-full items-center gap-3 border-b border-border/60 px-5 text-left"
+                            >
+                              <span className="size-[18px] shrink-0" />
+                              <span className="w-16 shrink-0 text-xs text-muted-foreground">
+                                {dayOrdinal(due.payment_due_date, dateFormat)}
+                              </span>
+                              <span className="text-lg">💳</span>
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate font-medium">{due.name}</p>
+                                <p className="text-xs text-muted-foreground">
+                                  {due.statement_date
+                                    ? `Statement ${dayOrdinal(due.statement_date, dateFormat)}`
+                                    : "Plaid statement"}
+                                  {due.minimum_payment != null
+                                    ? ` · Min ${money(due.minimum_payment)}`
+                                    : ""}
+                                  {due.overdue ? " · Overdue" : ""}
+                                </p>
+                              </div>
+                              <span className="mono shrink-0 font-medium">
+                                {due.statement_balance != null ? money(due.statement_balance) : "-"}
+                              </span>
+                              {due.paid ? (
+                                <Check className="size-4 shrink-0 text-good" />
+                              ) : (
+                                <span className="size-4 shrink-0" />
+                              )}
+                            </div>
+                          ))}
+                      </div>
+                    ) : null}
                     {sections.map((sec) => (
                       <div key={sec.key}>
                         <button

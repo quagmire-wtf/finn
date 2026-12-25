@@ -6,7 +6,7 @@ Finn runs on your machine; **natively** (Node 22+) or in **Docker**. Your transa
 
 **Amounts:** **negative = money out**, **positive = money in** (same convention in the UI, Ask, and MCP SQL).
 
-**Default URL:** [http://127.0.0.1:1688](http://127.0.0.1:1688)
+**Default URL:** [http://127.0.0.1:1688](http://127.0.0.1:1688). The desk also answers on `localhost`, this machine’s hostname, and LAN addresses on the same port.
 
 Procedural walkthrough (FedTerm, Terminal, PowerShell, Docker, wizard, troubleshooting): **[onboarding.md](./onboarding.md)**.
 
@@ -124,6 +124,20 @@ That covers up to **25 institutions** and **25 apps**. Prices can change; confir
 
 **Without SimpleFIN:** manual accounts, hand-entered transactions, and Copilot Money CSV import still work.
 
+### Plaid backup (optional)
+
+SimpleFIN stays the main sync. Plaid can fill gaps: missed transactions, balances, holdings, and banks SimpleFIN cannot connect.
+
+- Hidden kill switch: `FINN_PLAID` defaults **on**. Set `FINN_PLAID=0` to hide Plaid UI and skip all Plaid calls. SimpleFIN setup, cron, toolbar sync, and the ledger keep working.
+- Settings → Banks (when the flag is on): save Trial or Sandbox keys, connect with Plaid Link, then map each Plaid account onto an existing Finn account or create a new one.
+- Mapped SimpleFIN accounts: Plaid inserts a transaction only when no live row already matches. SimpleFIN keeps balance and holdings when it already returned them.
+- Mapped credit cards: Plaid Liabilities fills statement date, statement balance, due date, and minimum payment when the Item has consented. Existing connections may need Update in Settings.
+- Trial plan: real production data, **10 Items**. Removing an Item does **not** free a Trial slot. Persist access tokens.
+- Optional env: `FINN_PLAID_CLIENT_ID`, `FINN_PLAID_SECRET`, `FINN_PLAID_ENV` (`sandbox` or `production`).
+- If Plaid or the Trial fails, Finn records a Plaid error and still finishes the SimpleFIN refresh.
+
+Toolbar refresh runs SimpleFIN first, then Plaid as best-effort.
+
 ### Logo.dev (optional bank / holding logos)
 
 - Settings → Banks, or env `LOGO_DEV_PUBLISHABLE_KEY` / `NEXT_PUBLIC_LOGO_DEV_PUBLISHABLE_KEY` (publishable `pk_…` key).
@@ -181,13 +195,13 @@ Settings → MCP: enable/disable (default **on**), copy URL, manage **named bear
 | `finn_ledger_snapshot` | Preferred first call: year or rolling-window overview                                                    |
 | `finn_sql_schema`      | Call before the first `finn_sql` (tables, fields, leaf filter, examples)                                 |
 | `finn_sql`             | Preferred custom analysis: read-only `SELECT`; default limit 500 / max 2000; response capped (~200 rows) |
-| `finn_list_accounts`   | Resolve nicknames / balances; optional archived                                                          |
+| `finn_list_accounts`   | Resolve nicknames / balances / SimpleFIN-Plaid feed / mapped card dues; optional archived                 |
 | `finn_list_categories` | Taxonomy + excluded flags                                                                                |
 | `finn_projections`     | 12-month forecast from the current month, what-if, one-offs, category outlook, ending balances            |
 
 There is **no separate Reports page**. Custom analysis goes through **Ask Finn** (in-process tools) or an external MCP client; both use `finn_sql` / `finn_ledger_snapshot`. Full transaction CSV export remains under Settings → Data.
 
-Allowed SQL tables include transactions, categories, accounts, tags, transaction_tags, budgets, recurrings, holdings, balance_snapshots. Leaf filters skip soft-deleted rows and split parents.
+Allowed SQL tables include transactions, categories, accounts, tags, transaction_tags, budgets, recurrings, holdings, balance_snapshots, account_provider_links. Leaf filters skip soft-deleted rows and split parents. Transaction `external_id` prefixes: `sf:` SimpleFIN, `plaid:` Plaid, `copilot:` Copilot CSV. Mapped credit cards can carry Plaid statement and due-date fields.
 
 ---
 
@@ -197,7 +211,7 @@ Allowed SQL tables include transactions, categories, accounts, tags, transaction
 - Unlock methods: **recovery passphrase** (min 8 characters), **exactly 4-digit PIN**, and/or **WebAuthn passkeys with PRF**. At least one method must remain.
 - PIN throttle: **5 failures → ~60s lockout** (process-local).
 - Auto-lock idle: **0–240** minutes (default **15**; `0` = never). Lock now from the shell.
-- WebAuthn: `FINN_RP_ID` (default `localhost`), `FINN_ORIGIN` (default `http://{rpID}:1688`). Must match the URL you open in the browser (Docker compose sets `FINN_ORIGIN=http://127.0.0.1:1688`).
+- WebAuthn: by default `FINN_RP_ID` / `FINN_ORIGIN` follow the browser host. Set them only to pin passkeys to one URL. Passkeys need a secure context (`localhost`, `127.0.0.1`, or HTTPS); PIN and passphrase work on any host.
 - If the database was moved or is missing: on-screen **DB recovery** (adopt path / create / reset).
 
 **Privacy caveats:** Desk lock ≠ full encryption of the SQLite files. Treat filesystem or Docker volume access like access to the app. Use full-disk encryption (FileVault, BitLocker, etc.). AI helpers call **only** the endpoint you configure.
@@ -369,13 +383,15 @@ Rocket Money / Monarch / others: use whatever CSV or OFX export you have, or sta
 | `FINN_SETTINGS_PATH` / `FINN_TRANSACTIONS_PATH`                           | Split DB path overrides                                             |
 | `FINN_BOOTSTRAP`                                                          | Path to bootstrap JSON                                              |
 | `FINN_SIMPLEFIN_CONFIG`                                                   | Path to SimpleFIN config JSON (`accessUrl`)                         |
+| `FINN_PLAID`                                                              | Plaid backup kill switch. Default on; set `0` / `false` / `off` to disable |
+| `FINN_PLAID_CLIENT_ID` / `FINN_PLAID_SECRET` / `FINN_PLAID_ENV`           | Optional Plaid key and environment overrides                        |
 | `FINN_MCP_TOKEN`                                                          | Optional env bearer token for MCP                                   |
 | `FINN_AI_CONFIG`                                                          | Path to AI config JSON                                              |
 | `FINN_AI_PROVIDER` / `FINN_AI_BASE_URL` / `FINN_AI_KEY` / `FINN_AI_MODEL` | AI slot overrides                                                   |
 | `FINN_ATTACHMENTS_DIR`                                                    | Ask attachment storage root                                         |
 | `FINN_PORT` / `PORT`                                                      | Listen port (default `1688`)                                        |
-| `HOSTNAME`                                                                | Docker sets `0.0.0.0` for the standalone server                     |
-| `FINN_RP_ID` / `FINN_ORIGIN`                                              | WebAuthn relying party (must match browser URL)                     |
+| `HOSTNAME` / `FINN_HOSTNAME`                                              | Standalone bind address. `Finn.command` defaults to `0.0.0.0` and ignores the macOS computer-name `HOSTNAME`. Docker sets `0.0.0.0`. |
+| `FINN_RP_ID` / `FINN_ORIGIN`                                              | Optional WebAuthn pin. Unset follows the browser host.               |
 | `LOGO_DEV_PUBLISHABLE_KEY` / `NEXT_PUBLIC_LOGO_DEV_PUBLISHABLE_KEY`       | Optional Logo.dev publishable key                                   |
 
 Gitignored runtime files (do not commit): `config/finn-bootstrap.json`, `config/ai-config.json`, `config/simplefin.json`, `/data/*`.

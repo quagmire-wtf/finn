@@ -29,11 +29,51 @@ function challenges() {
   return globalForWa.__finnWaChallenges;
 }
 
-export function webauthnConfig() {
-  const rpID = process.env.FINN_RP_ID || "localhost";
+function hostnameFromHostHeader(host: string) {
+  return host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").trim();
+}
+
+function requestHost(req: Request) {
+  const forwarded = String(req.headers.get("x-forwarded-host") || "")
+    .split(",")[0]
+    ?.trim();
+  return forwarded || String(req.headers.get("host") || "").trim();
+}
+
+function requestOrigin(req: Request) {
+  const origin = String(req.headers.get("origin") || "").trim().replace(/\/$/, "");
+  if (origin) return origin;
+  const proto = String(req.headers.get("x-forwarded-proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const scheme = proto || (() => {
+    try {
+      return new URL(req.url).protocol.replace(":", "") || "http";
+    } catch {
+      return "http";
+    }
+  })();
+  const host = requestHost(req) || "localhost:1688";
+  return `${scheme}://${host}`;
+}
+
+/** Passkey RP follows the browser host unless FINN_RP_ID / FINN_ORIGIN pin it. */
+export function webauthnConfig(req?: Request) {
   const rpName = "Finn";
-  const origin = process.env.FINN_ORIGIN || `http://${rpID}:1688`;
-  return { rpID, rpName, origin };
+  const envRp = String(process.env.FINN_RP_ID || "").trim();
+  const envOrigin = String(process.env.FINN_ORIGIN || "").trim();
+  if (envRp || envOrigin) {
+    const rpID = envRp || "localhost";
+    const origin = envOrigin || `http://${rpID}:1688`;
+    return { rpID, rpName, origin };
+  }
+  if (req) {
+    const host = requestHost(req);
+    const rpID = hostnameFromHostHeader(host) || "localhost";
+    return { rpID, rpName, origin: requestOrigin(req) };
+  }
+  return { rpID: "localhost", rpName, origin: "http://localhost:1688" };
 }
 
 function putChallenge(key: string, type: "reg" | "auth", challenge: string) {
@@ -47,8 +87,8 @@ function takeChallenge(key: string, type: "reg" | "auth") {
   return row.challenge;
 }
 
-export async function beginRegistration(userId = "finn-owner") {
-  const { rpID, rpName } = webauthnConfig();
+export async function beginRegistration(req: Request, userId = "finn-owner") {
+  const { rpID, rpName } = webauthnConfig(req);
   const meta = loadVaultMeta();
   const existing = listVaultPasskeys(meta);
   const options = await generateRegistrationOptions({
@@ -78,10 +118,11 @@ export async function finishRegistration(
   prfFirst?: ArrayBuffer | Buffer | null,
   prfEvalFirst?: Buffer | null,
   name?: string | null,
+  req?: Request,
 ) {
   const expectedChallenge = takeChallenge("reg", "reg");
   if (!expectedChallenge) throw new Error("Registration challenge expired. Try again.");
-  const { rpID, origin } = webauthnConfig();
+  const { rpID, origin } = webauthnConfig(req);
   const verification = await verifyRegistrationResponse({
     response,
     expectedChallenge,
@@ -118,8 +159,8 @@ export async function finishRegistration(
   return result;
 }
 
-export async function beginAuthentication() {
-  const { rpID } = webauthnConfig();
+export async function beginAuthentication(req: Request) {
+  const { rpID } = webauthnConfig(req);
   const meta = loadVaultMeta();
   const credentials = listVaultPasskeys(meta);
   if (!credentials.length) throw new Error("No passkey registered.");
@@ -141,13 +182,13 @@ export async function beginAuthentication() {
   };
 }
 
-export async function finishAuthentication(response: AuthenticationResponseJSON) {
+export async function finishAuthentication(response: AuthenticationResponseJSON, req: Request) {
   const expectedChallenge = takeChallenge("auth", "auth");
   if (!expectedChallenge) throw new Error("Authentication challenge expired. Try again.");
   const credentialId = String(response?.id || "").trim();
   const cred = findVaultPasskey(credentialId);
   if (!cred) throw new Error("Unknown passkey.");
-  const { rpID, origin } = webauthnConfig();
+  const { rpID, origin } = webauthnConfig(req);
   const verification = await verifyAuthenticationResponse({
     response,
     expectedChallenge,

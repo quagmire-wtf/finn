@@ -12,6 +12,7 @@ export const MCP_SQL_ALLOWED_TABLES = [
   "recurrings",
   "holdings",
   "balance_snapshots",
+  "account_provider_links",
 ] as const;
 
 export const MCP_SQL_LIMITS = {
@@ -206,6 +207,8 @@ const FIELD_DOCS: Record<string, Record<string, Omit<FieldDef, "name" | "type"> 
     category_id: { description: "FK → categories.id (nullable = uncategorized)." },
     account: { description: "Account nickname string (matches accounts.name), not accounts.id." },
     notes: { description: "User notes; often empty. Useful for category-audit mismatches." },
+    feed_memo: { description: "SimpleFIN Bridge memo from the last sync; often empty. May contain a holdings ticker." },
+    asset_code: { description: "Holdings ticker / asset code when the feed provides one (nullable empty). Distinct codes mean distinct holdings." },
     pending: { type: "INTEGER", description: "1 = pending / not settled.", values: ["0", "1"] },
     posted_at: { description: "Unix ms when posted (nullable)." },
     transacted_at: { description: "Unix ms when transacted (nullable)." },
@@ -213,7 +216,10 @@ const FIELD_DOCS: Record<string, Record<string, Omit<FieldDef, "name" | "type"> 
     parent_id: { description: "FK → transactions.id when this row is a split child; NULL for top-level." },
     split_index: { description: "Child order within a split (nullable)." },
     deleted_at: { description: "Unix ms soft-delete; NULL = active. Leaf filter requires deleted_at IS NULL." },
-    external_id: { description: "Bank/feed unique id (nullable)." },
+    external_id: {
+      description:
+        "Bank/feed unique id (nullable). Prefix: sf: SimpleFIN, plaid: Plaid, copilot: Copilot CSV. Split children keep the parent id plus #sN. NULL usually means manual.",
+    },
   },
   categories: {
     id: { description: "Category primary key. Prefer finn_list_categories before hard-coding." },
@@ -232,15 +238,30 @@ const FIELD_DOCS: Record<string, Record<string, Omit<FieldDef, "name" | "type"> 
     id: { description: "Account primary key." },
     name: { description: "Nickname; joins to transactions.account." },
     bank_name: { description: "Institution label." },
-    provider_name: { description: "Feed provider label (e.g. SimpleFIN)." },
+    provider_name: { description: "Feed provider label (e.g. SimpleFIN or Plaid)." },
     account_type: { description: "Account type enum used by Finn UI." },
     balance: { description: "Current balance (desk value; not historical)." },
+    statement_balance: { description: "Credit card last statement balance from Plaid Liabilities (nullable)." },
+    statement_date: { description: "Credit card last statement date YYYY-MM-DD (nullable)." },
+    payment_due_date: { description: "Credit card next payment due date YYYY-MM-DD (nullable)." },
+    minimum_payment: { description: "Credit card minimum payment from Plaid Liabilities (nullable)." },
+    last_payment_amount: { description: "Credit card last payment amount from Plaid Liabilities (nullable)." },
+    last_payment_date: { description: "Credit card last payment date YYYY-MM-DD (nullable)." },
+    liability_overdue: {
+      type: "INTEGER",
+      description: "1 when Plaid reports the credit card payment overdue.",
+      values: ["0", "1"],
+    },
+    liabilities_synced_at: { description: "Unix ms when Plaid Liabilities last wrote this card (nullable)." },
     archived: { type: "INTEGER", description: "1 = archived / hidden by default.", values: ["0", "1"] },
     color: { description: "UI color hex." },
     sort: { description: "UI sort order." },
     bank_domain: { description: "Institution domain for logos (optional)." },
     sync_transactions: { type: "INTEGER", description: "1 = sync txs from feed.", values: ["0", "1"] },
-    external_id: { description: "Feed account id (nullable)." },
+    external_id: {
+      description:
+        "Primary feed account id (nullable). sf: SimpleFIN, plaid: Plaid-only. Mapped SimpleFIN cards keep sf:; Plaid identity lives in account_provider_links.",
+    },
   },
   tags: {
     id: { description: "Tag primary key." },
@@ -291,6 +312,17 @@ const FIELD_DOCS: Record<string, Record<string, Omit<FieldDef, "name" | "type"> 
     account_id: { description: "FK → accounts.id." },
     balance: { description: "Balance on that day." },
   },
+  account_provider_links: {
+    id: { description: "Link row primary key." },
+    account_id: { description: "FK → accounts.id." },
+    provider: { description: "Backup feed provider.", values: ["plaid"] },
+    provider_account_id: { description: "Plaid account id." },
+    item_id: { description: "Plaid Item id for the institution connection." },
+    institution_id: { description: "Plaid institution id." },
+    mask: { description: "Account mask / last4 when known." },
+    created_at: { description: "Unix ms created." },
+    updated_at: { description: "Unix ms last mapped." },
+  },
 };
 
 const TABLE_META: Record<
@@ -309,6 +341,7 @@ const TABLE_META: Record<
       "Always alias as t and apply leaf_rows.filter unless auditing split parents.",
       "Category filter: c.name = 'Personal Care' or t.category_id = 17 (after finn_list_categories).",
       "Year: substr(t.date, 1, 4) = '2021' · Month: substr(t.date, 1, 7) = '2021-06'.",
+      "Feed source: t.external_id LIKE 'sf:%' SimpleFIN, 'plaid:%' Plaid, 'copilot:%' Copilot CSV. Split children use the parent prefix before #.",
     ],
   },
   categories: {
@@ -320,9 +353,15 @@ const TABLE_META: Record<
     ],
   },
   accounts: {
-    description: "Account nicknames, institutions, current balances.",
+    description: "Account nicknames, institutions, current balances, and Plaid credit-card bill fields.",
     primary_key: "id",
-    tips: ["Join from transactions via a.name = t.account (not id).", "Hide archived: COALESCE(a.archived, 0) = 0."],
+    joins: ["LEFT JOIN account_provider_links l ON l.account_id = a.id AND l.provider = 'plaid'"],
+    tips: [
+      "Join from transactions via a.name = t.account (not id).",
+      "Hide archived: COALESCE(a.archived, 0) = 0.",
+      "Credit card dues: a.account_type = 'credit_card' AND a.payment_due_date IS NOT NULL.",
+      "Plaid mapping: EXISTS (SELECT 1 FROM account_provider_links l WHERE l.account_id = a.id AND l.provider = 'plaid').",
+    ],
   },
   tags: {
     description: "Free-form tags.",
@@ -349,6 +388,12 @@ const TABLE_META: Record<
     description: "Historical end-of-day account balances.",
     primary_key: ["day", "account_id"],
     joins: ["LEFT JOIN accounts a ON a.id = b.account_id"],
+  },
+  account_provider_links: {
+    description: "Plaid account mappings onto Finn accounts. No access tokens.",
+    primary_key: "id",
+    joins: ["LEFT JOIN accounts a ON a.id = l.account_id"],
+    tips: ["provider is currently plaid. One Finn account can keep a SimpleFIN external_id and a Plaid link."],
   },
 };
 
@@ -428,6 +473,8 @@ export function mcpSqlSchemaPayload() {
       spent: "SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END)",
       income: "SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END)",
       category_included: "COALESCE(c.excluded, 0) = 0",
+      feed_source:
+        "CASE WHEN t.external_id LIKE 'sf:%' THEN 'simplefin' WHEN t.external_id LIKE 'plaid:%' THEN 'plaid' WHEN t.external_id LIKE 'copilot:%' THEN 'copilot' ELSE 'manual' END",
     },
     leaf_rows: {
       why: "Split parents are bank shells; count leaf rows only (unsplit txs + split children).",
@@ -443,6 +490,7 @@ export function mcpSqlSchemaPayload() {
       "recurrings.category_id → categories.id",
       "holdings.account_id → accounts.id",
       "balance_snapshots.account_id → accounts.id",
+      "account_provider_links.account_id → accounts.id",
       "transactions.parent_id → transactions.id (split children)",
     ],
     tables,
@@ -478,6 +526,12 @@ WHERE substr(t.date, 1, 4) = '2021'
 GROUP BY c.name
 ORDER BY spent DESC
 LIMIT 25`,
+      `SELECT a.name, a.payment_due_date, a.statement_date, a.statement_balance, a.minimum_payment, a.liability_overdue
+FROM accounts a
+WHERE COALESCE(a.archived, 0) = 0
+  AND a.account_type = 'credit_card'
+  AND a.payment_due_date IS NOT NULL
+ORDER BY a.payment_due_date, a.name`,
     ],
     tool_choice: {
       prefer_snapshot: "Year / rolling totals → finn_ledger_snapshot first.",

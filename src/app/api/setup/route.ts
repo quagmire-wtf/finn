@@ -12,6 +12,7 @@ import {
   createSession,
   destroyAllSessions,
   getRequestSession,
+  sessionCookieOptions,
 } from "@/lib/session";
 import { setBackgroundDek, setRequestDek } from "@/lib/session-sync";
 import {
@@ -105,7 +106,7 @@ export async function POST(req: NextRequest) {
         setupComplete: hasVault,
         vaultConfigured: hasVault,
       });
-      res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, path: "/", maxAge: 0 });
+      res.cookies.set(SESSION_COOKIE, "", sessionCookieOptions(req, { maxAge: 0 }));
       return res;
     } catch (e) {
       return NextResponse.json({ error: String((e as Error).message || e) }, { status: 400 });
@@ -125,12 +126,7 @@ export async function POST(req: NextRequest) {
       setRequestDek(dek);
       setBackgroundDek(dek);
       const res = NextResponse.json({ ok: true });
-      res.cookies.set(SESSION_COOKIE, id, {
-        httpOnly: true,
-        sameSite: "lax",
-        path: "/",
-        secure: process.env.NODE_ENV === "production",
-      });
+      res.cookies.set(SESSION_COOKIE, id, sessionCookieOptions(req));
       return res;
     } catch (e) {
       return NextResponse.json({ error: String((e as Error).message || e) }, { status: 400 });
@@ -139,7 +135,7 @@ export async function POST(req: NextRequest) {
 
   if (step === "begin-passkey") {
     try {
-      const options = await beginRegistration();
+      const options = await beginRegistration(req);
       const prfEvalFirst = registrationPrfEvalFirst();
       return NextResponse.json({
         options,
@@ -162,6 +158,8 @@ export async function POST(req: NextRequest) {
         rec.dek,
         prfFirst,
         prfEvalFirst,
+        null,
+        req,
       );
       return NextResponse.json({ ok: true, ...result });
     } catch (e) {
@@ -218,7 +216,7 @@ export async function POST(req: NextRequest) {
       dbPath: boot.settingsPath,
       settingsPath: boot.settingsPath,
     });
-    res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, path: "/", maxAge: 0 });
+    res.cookies.set(SESSION_COOKIE, "", sessionCookieOptions(req, { maxAge: 0 }));
     return res;
   }
 

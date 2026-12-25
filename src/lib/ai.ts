@@ -6,6 +6,7 @@ import {
   normalizeSuggestionTitleKey,
   rememberSuggestion,
 } from "./category-suggestion-cache";
+import { listMappedCreditCardDues } from "./card-liabilities";
 import { getDb, getSetting, monthKey, setSetting } from "./db";
 import { LEAF_TX_SQL } from "./tx-splits";
 import {
@@ -191,6 +192,27 @@ export function loadAiConfig(): AiConfig {
     model,
     fromFile: !!readFileConfig(),
     configPath: CONFIG_PATH(),
+  };
+}
+
+/**
+ * Config for a specific provider slot (e.g. the Ask chatbox switched providers without
+ * changing Settings). The active provider keeps its env/file overrides.
+ */
+export function loadAiConfigFor(provider?: string | null): AiConfig {
+  const active = loadAiConfig();
+  if (!provider) return active;
+  const p = normalizeProvider(provider);
+  if (p === active.provider) return active;
+  const slot = loadAiProviderMap()[p];
+  const apiKey = slot.apiKey || DEFAULTS[p].apiKey;
+  return {
+    provider: p,
+    baseUrl: (slot.baseUrl || DEFAULTS[p].baseUrl).trim().replace(/\/+$/, ""),
+    apiKey: apiKey || (p === "lmstudio" ? "lmstudio" : ""),
+    model: slot.model || DEFAULTS[p].model,
+    fromFile: active.fromFile,
+    configPath: active.configPath,
   };
 }
 
@@ -612,6 +634,7 @@ export function ledgerContext(months = 6) {
       excluded: !!t.excluded,
       category: t.category,
     })),
+    card_dues: listMappedCreditCardDues(),
   };
 }
 
@@ -1011,10 +1034,9 @@ export function ensureAskConfig(overrides?: {
   apiKey?: string;
   model?: string;
 }) {
-  const cfg = loadAiConfig();
+  const cfg = loadAiConfigFor(overrides?.provider);
   const next = {
     ...cfg,
-    provider: (overrides?.provider as typeof cfg.provider) || cfg.provider,
     baseUrl: overrides?.baseUrl?.trim() || cfg.baseUrl,
     apiKey: overrides?.apiKey != null ? String(overrides.apiKey) : cfg.apiKey,
     model: overrides?.model?.trim() || cfg.model,
