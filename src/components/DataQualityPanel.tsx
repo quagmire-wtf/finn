@@ -3,10 +3,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowDown, ArrowUp, Loader2, RotateCcw, ScanSearch, Search, Trash2, X } from "lucide-react";
+import {
+  DuplicateWarningIcon,
+  useDuplicateAttentionOptional,
+} from "@/components/DuplicateAttention";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { publishDuplicatesChanged } from "@/lib/duplicate-attention";
 import { money } from "@/lib/format";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -58,6 +63,7 @@ function trashSource(externalId: string | null | undefined) {
 
 export function DataQualityPanel() {
   const [tab, setTab] = useState<Tab>("duplicates");
+  const duplicatesPending = !!useDuplicateAttentionOptional()?.pending;
 
   return (
     <div className="space-y-4">
@@ -73,13 +79,16 @@ export function DataQualityPanel() {
             type="button"
             onClick={() => setTab(t.id)}
             className={cn(
-              "flex-1 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+              "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
               tab === t.id
                 ? "bg-accent text-accent-foreground"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
             )}
           >
             {t.label}
+            {t.id === "duplicates" && duplicatesPending ? (
+              <DuplicateWarningIcon side="top" />
+            ) : null}
           </button>
         ))}
       </div>
@@ -147,6 +156,7 @@ function DuplicatesSection() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not load duplicates.");
       applyScanResult(data as ScanResult, false);
+      publishDuplicatesChanged();
     } catch {
       /* first open; empty until rescan */
     }
@@ -197,6 +207,7 @@ function DuplicatesSection() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Scan failed.");
       applyScanResult(data as ScanResult, true);
+      publishDuplicatesChanged();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
@@ -320,6 +331,7 @@ function DuplicatesSection() {
       toast(`Moved ${Number(data.deleted || 0).toLocaleString()} transaction(s) to trash.`);
       // Refresh the list only; do not start another loose+AI rescan.
       await loadPersisted();
+      publishDuplicatesChanged();
       setSelected(new Set());
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

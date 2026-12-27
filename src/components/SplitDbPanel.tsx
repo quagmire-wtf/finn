@@ -2,12 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Search, X } from "lucide-react";
-import {
-  PeriodShortcutsMenu,
-  PeriodValuePicker,
-  periodModeBtnClass,
-  periodModeTrackClass,
-} from "@/components/PeriodPickers";
+import { PeriodToolbar } from "@/components/PeriodPickers";
 import {
   filtersToQueryParams,
   TransactionFilters,
@@ -536,31 +531,13 @@ export function SplitDbPanel({
                   </button>
                 ) : null}
               </div>
-              <div className="flex min-w-0 items-center gap-1.5">
-                <div className={periodModeTrackClass()}>
-                  {(
-                    [
-                      { value: "month", label: "Month" },
-                      { value: "year", label: "Year" },
-                      { value: "range", label: "Range" },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.value}
-                      type="button"
-                      onClick={() => setPeriodMode(m.value)}
-                      className={periodModeBtnClass(period.mode === m.value)}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-                <PeriodShortcutsMenu
-                  activeId={matchingPeriodShortcut(period)}
-                  onSelect={(id) => void applyShortcut(id)}
-                />
-                <PeriodValuePicker period={period} onChange={applyPeriod} />
-              </div>
+              <PeriodToolbar
+                period={period}
+                activeShortcut={matchingPeriodShortcut(period)}
+                onMode={setPeriodMode}
+                onShortcut={(id) => void applyShortcut(id)}
+                onChange={applyPeriod}
+              />
             </div>
             <p className="text-sm text-muted-foreground">
               {draftPreview ? (

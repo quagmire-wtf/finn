@@ -5,6 +5,7 @@ import { AskSidebarHostProvider } from "@/components/ask/AskSidebarHost";
 import { BackTrackTracker } from "@/components/BackTrack";
 import { SettingsSidebarHostProvider } from "@/components/SettingsSidebarHost";
 import { DesktopViewportNotice } from "@/components/DesktopViewportNotice";
+import { DuplicateAttentionProvider } from "@/components/DuplicateAttention";
 import { DuplicateScanBanner } from "@/components/DuplicateScanBanner";
 import { LedgerReadOnlyBanner } from "@/components/LedgerReadOnlyBanner";
 import { QuorumPresenceProvider } from "@/components/QuorumPresence";
@@ -45,12 +46,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                   <SessionGuard>
                     <AskSidebarHostProvider>
                       <SettingsSidebarHostProvider>
-                        <ChatSessionProvider>
-                          <LedgerReadOnlyBanner />
-                          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                            {children}
-                          </div>
-                        </ChatSessionProvider>
+                        <DuplicateAttentionProvider>
+                          <ChatSessionProvider>
+                            <LedgerReadOnlyBanner />
+                            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                              {children}
+                            </div>
+                          </ChatSessionProvider>
+                        </DuplicateAttentionProvider>
                       </SettingsSidebarHostProvider>
                     </AskSidebarHostProvider>
                   </SessionGuard>

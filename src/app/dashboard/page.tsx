@@ -18,8 +18,7 @@ import {
 } from "@/components/charts";
 import { MonthFlowSankey } from "@/components/MonthFlowSankey";
 import {
-  PeriodShortcutsMenu,
-  PeriodValuePicker,
+  PeriodToolbar,
   periodModeBtnClass,
   periodModeTrackClass,
 } from "@/components/PeriodPickers";
@@ -116,12 +115,6 @@ type DashboardData = {
   review: ReviewTx[];
   reviewTotal: number;
 };
-
-const PERIOD_MODES: { value: PeriodMode; label: string }[] = [
-  { value: "month", label: "Month" },
-  { value: "year", label: "Year" },
-  { value: "range", label: "Range" },
-];
 
 type SpendChartMode = "bar" | "area";
 type NwScale = "1M" | "3M" | "6M" | "YTD" | "1Y" | "5Y" | "All";
@@ -446,23 +439,13 @@ export default function DashboardPage() {
       title="Dashboard"
       toolbar={
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-          <div className={periodModeTrackClass()}>
-            {PERIOD_MODES.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                onClick={() => setFlowPeriodMode(m.value)}
-                className={periodModeBtnClass(flowPeriod.mode === m.value)}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-          <PeriodShortcutsMenu
-            activeId={activeShortcut}
-            onSelect={(id) => applyFlowPeriod(resolvePeriodShortcut(id))}
+          <PeriodToolbar
+            period={flowPeriod}
+            activeShortcut={activeShortcut}
+            onMode={setFlowPeriodMode}
+            onShortcut={(id) => applyFlowPeriod(resolvePeriodShortcut(id))}
+            onChange={applyFlowPeriod}
           />
-          <PeriodValuePicker period={flowPeriod} onChange={applyFlowPeriod} />
         </div>
       }
     >

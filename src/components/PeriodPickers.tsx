@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { useTheme } from "@/components/ThemeProvider";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -16,6 +24,7 @@ import {
   shiftRange,
   shiftYear,
   type Period,
+  type PeriodMode,
   type PeriodShortcutId,
   periodLabel,
 } from "@/lib/period";
@@ -39,6 +48,12 @@ const MONTH_LABELS = [
 ];
 
 const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+
+const PERIOD_MODES: { value: PeriodMode; label: string }[] = [
+  { value: "month", label: "Month" },
+  { value: "year", label: "Year" },
+  { value: "range", label: "Range" },
+];
 
 function parseIsoDay(iso: string) {
   const [y, m, d] = iso.split("-").map(Number);
@@ -847,6 +862,187 @@ export function DateRangePeriodPicker({
       >
         <ChevronRight className="size-3.5" />
       </button>
+    </div>
+  );
+}
+
+function PeriodModeTrack({
+  mode,
+  onMode,
+}: {
+  mode: PeriodMode;
+  onMode: (mode: PeriodMode) => void;
+}) {
+  return (
+    <div className={periodModeTrackClass()}>
+      {PERIOD_MODES.map((m) => (
+        <button
+          key={m.value}
+          type="button"
+          onClick={() => onMode(m.value)}
+          className={periodModeBtnClass(mode === m.value)}
+        >
+          {m.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function PeriodToolbarControls({
+  period,
+  activeShortcut,
+  onMode,
+  onShortcut,
+  onChange,
+}: {
+  period: Period;
+  activeShortcut: PeriodShortcutId | null;
+  onMode: (mode: PeriodMode) => void;
+  onShortcut: (id: PeriodShortcutId) => void | Promise<void>;
+  onChange: (next: Period) => void;
+}) {
+  return (
+    <div className="flex items-center gap-1.5">
+      <PeriodModeTrack mode={period.mode} onMode={onMode} />
+      <PeriodShortcutsMenu activeId={activeShortcut} onSelect={onShortcut} />
+      <PeriodValuePicker period={period} onChange={onChange} />
+    </div>
+  );
+}
+
+function siblingWidth(parent: HTMLElement, host: HTMLElement) {
+  const styles = getComputedStyle(parent);
+  const gap = Number.parseFloat(styles.columnGap || styles.gap || "0") || 0;
+  let width = 0;
+  let count = 0;
+  for (const child of Array.from(parent.children)) {
+    if (child === host) continue;
+    width += (child as HTMLElement).offsetWidth;
+    count += 1;
+  }
+  return { width, gap, count };
+}
+
+/**
+ * Period mode, quick pick, and value picker.
+ * When the expanded controls would wrap onto a second toolbar row, they collapse into a menu.
+ */
+export function PeriodToolbar({
+  period,
+  activeShortcut,
+  onMode,
+  onShortcut,
+  onChange,
+  className,
+}: {
+  period: Period;
+  activeShortcut: PeriodShortcutId | null;
+  onMode: (mode: PeriodMode) => void;
+  onShortcut: (id: PeriodShortcutId) => void | Promise<void>;
+  onChange: (next: Period) => void;
+  className?: string;
+}) {
+  const { dateFormat } = useTheme();
+  const hostRef = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const label = periodLabel(period, dateFormat);
+
+  const controls = (
+    <PeriodToolbarControls
+      period={period}
+      activeShortcut={activeShortcut}
+      onMode={onMode}
+      onShortcut={onShortcut}
+      onChange={onChange}
+    />
+  );
+
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    const measure = measureRef.current;
+    const parent = host?.parentElement;
+    if (!host || !measure || !parent) return;
+
+    const update = () => {
+      const expandedWidth = measure.scrollWidth;
+      if (expandedWidth <= 0) return;
+      const parentWidth = parent.clientWidth;
+      const siblings = siblingWidth(parent, host);
+      const needed = expandedWidth + siblings.width + siblings.gap * siblings.count;
+      setCompact(needed > parentWidth + 1);
+    };
+
+    const ro = new ResizeObserver(update);
+    ro.observe(parent);
+    ro.observe(measure);
+    for (const child of Array.from(parent.children)) {
+      if (child !== host) ro.observe(child);
+    }
+    update();
+    return () => ro.disconnect();
+  }, [period, activeShortcut, label]);
+
+  useEffect(() => {
+    if (!compact) setMenuOpen(false);
+  }, [compact]);
+
+  let body: ReactNode;
+  if (compact) {
+    body = (
+      <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            className={periodShortcutTriggerClass(false)}
+            aria-label="Choose period"
+          >
+            <CalendarDays className="size-3.5 text-muted-foreground" />
+            <span className="max-w-[12rem] truncate text-left tabular-nums text-foreground">
+              {label}
+            </span>
+            <ChevronDown className="size-3.5 text-muted-foreground" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-auto min-w-[16rem] p-2">
+          <div className="flex flex-col items-stretch gap-2">
+            <PeriodModeTrack mode={period.mode} onMode={onMode} />
+            <div className="flex flex-col gap-0.5">
+              {PERIOD_SHORTCUTS.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    void onShortcut(s.id);
+                  }}
+                  className={cn(periodShortcutClass(activeShortcut === s.id), "w-full justify-start")}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+            <PeriodValuePicker period={period} onChange={onChange} />
+          </div>
+        </PopoverContent>
+      </Popover>
+    );
+  } else {
+    body = controls;
+  }
+
+  return (
+    <div ref={hostRef} className={cn("relative flex min-w-0 items-center", className)}>
+      <div
+        ref={measureRef}
+        className="pointer-events-none invisible fixed top-0 left-[-10000px] w-max"
+        aria-hidden
+        inert
+      >
+        {controls}
+      </div>
+      {body}
     </div>
   );
 }

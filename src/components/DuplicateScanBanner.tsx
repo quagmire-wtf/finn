@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import type { DupScanProgress } from "@/lib/dup-scan-job";
+import { publishDuplicatesChanged } from "@/lib/duplicate-attention";
 import { dismissToast, toast } from "@/lib/toast";
 
 const POLL_MS = 1200;
@@ -66,6 +67,9 @@ export function DuplicateScanBanner() {
       ].join("|");
       if (key === lastKey.current) return;
       lastKey.current = key;
+      if (job.status === "done" || job.status === "error") {
+        publishDuplicatesChanged();
+      }
 
       toast({
         id: TOAST_ID,

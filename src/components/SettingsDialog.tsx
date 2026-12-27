@@ -57,6 +57,10 @@ import { publishAiSetupChanged } from "@/lib/ai-setup";
 import { useAutofocus } from "@/lib/use-autofocus";
 import { SettingsDetails } from "@/components/SettingsDetails";
 import { useSettingsSidebarHost } from "@/components/SettingsSidebarHost";
+import {
+  DuplicateWarningIcon,
+  useDuplicateAttentionOptional,
+} from "@/components/DuplicateAttention";
 import { PRODUCT_ABOUT, PRODUCT_BLURB, PRODUCT_GITHUB_URL, PRODUCT_NAME, PRODUCT_VERSION } from "@/lib/brand";
 import { todayIso } from "@/lib/format";
 import {
@@ -826,6 +830,8 @@ export function SettingsScreen() {
   const [focusId, setFocusId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const mobileSearchInputRef = useRef<HTMLInputElement>(null);
+  const duplicateAttention = useDuplicateAttentionOptional();
+  const duplicatesPending = !!duplicateAttention?.pending;
   useAutofocus(searchInputRef);
   const focusClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipUrlWrite = useRef(false);
@@ -2096,7 +2102,10 @@ export function SettingsScreen() {
                       )}
                     >
                       <Icon className="size-[18px] shrink-0 stroke-[1.75] opacity-90" />
-                      {n.label}
+                      <span className="min-w-0 flex-1 truncate">{n.label}</span>
+                      {n.id === "data" && duplicatesPending ? (
+                        <DuplicateWarningIcon />
+                      ) : null}
                     </button>
                   );
                 })}
@@ -3593,7 +3602,12 @@ export function SettingsScreen() {
                             Find duplicates, AI verify, and restore soft-deleted rows
                           </p>
                         </div>
-                        <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="flex shrink-0 items-center gap-2">
+                          {duplicatesPending ? (
+                            <DuplicateWarningIcon side="top" />
+                          ) : null}
+                          <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                        </span>
                       </button>
                     </SettingsBlock>
                   </div>

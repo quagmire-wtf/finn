@@ -31,12 +31,7 @@ import {
   ShimmerBlock,
   TransactionListSkeleton,
 } from "@/components/Shimmer";
-import {
-  PeriodShortcutsMenu,
-  PeriodValuePicker,
-  periodModeBtnClass,
-  periodModeTrackClass,
-} from "@/components/PeriodPickers";
+import { PeriodToolbar } from "@/components/PeriodPickers";
 import {
   emptyRecurringForm,
   RecurringFormDialog,
@@ -1503,29 +1498,13 @@ function TransactionsBody() {
               </button>
             ) : null}
           </div>
-          <div className="flex min-w-0 items-center gap-1.5">
-            <div className={periodModeTrackClass()}>
-              {[
-                { value: "month", label: "Month" },
-                { value: "year", label: "Year" },
-                { value: "range", label: "Range" },
-              ].map((m) => (
-                <button
-                  key={m.value}
-                  type="button"
-                  onClick={() => setPeriodMode(m.value as PeriodMode)}
-                  className={periodModeBtnClass(period.mode === m.value)}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-            <PeriodShortcutsMenu
-              activeId={activeShortcut}
-              onSelect={(id) => applyPeriod(resolvePeriodShortcut(id))}
-            />
-            <PeriodValuePicker period={period} onChange={applyPeriod} />
-          </div>
+          <PeriodToolbar
+            period={period}
+            activeShortcut={activeShortcut}
+            onMode={setPeriodMode}
+            onShortcut={(id) => applyPeriod(resolvePeriodShortcut(id))}
+            onChange={applyPeriod}
+          />
         </div>
       }
       actions={addDialog}

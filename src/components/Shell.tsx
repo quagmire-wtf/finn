@@ -45,6 +45,10 @@ import { FinnVanityComponent } from "@/components/FinnVanityComponent";
 import { AskSidebar } from "@/components/ask/AskSidebar";
 import { useAskSidebarHostOptional } from "@/components/ask/AskSidebarHost";
 import { useSettingsSidebarHostOptional } from "@/components/SettingsSidebarHost";
+import {
+  DuplicateWarningIcon,
+  useDuplicateAttentionOptional,
+} from "@/components/DuplicateAttention";
 import { useQuorumPresence } from "@/components/QuorumPresence";
 import { useTheme } from "@/components/ThemeProvider";
 import { isBankSyncing, runBankSync, subscribeBankSync } from "@/lib/bank-sync";
@@ -463,6 +467,8 @@ function SidebarBody({
 
   const askHost = useAskSidebarHostOptional();
   const settingsHost = useSettingsSidebarHostOptional();
+  const duplicateAttention = useDuplicateAttentionOptional();
+  const duplicatesPending = !!duplicateAttention?.pending;
   const chatsPanel = askHost?.chats ?? null;
   const settingsActive = !!settingsHost?.active;
   const slideToChats = !!chatsPanel && askHost?.panel === "chats";
@@ -552,7 +558,8 @@ function SidebarBody({
               ) : (
                 <Settings className="size-[18px] shrink-0 stroke-[1.75] opacity-90" />
               )}
-              Settings
+              <span className="min-w-0 flex-1 truncate">Settings</span>
+              {duplicatesPending ? <DuplicateWarningIcon /> : null}
             </Link>
           </nav>
         </div>

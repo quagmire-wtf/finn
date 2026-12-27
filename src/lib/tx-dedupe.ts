@@ -995,6 +995,15 @@ export function listPersistedDuplicateGroups(limitGroups = 500) {
   return hydrateGroupsFromFindings(loadFindingRows(), limitGroups);
 }
 
+/** Count live duplicate groups waiting for review (no group payload). */
+export function persistedDuplicateSummary() {
+  const listed = listPersistedDuplicateGroups(0);
+  return {
+    groupCount: listed.groupCount,
+    extraCount: listed.extraCount,
+  };
+}
+
 function refreshHintCacheFromFindings() {
   const rows = loadFindingRows();
   const possible = new Set<number>();

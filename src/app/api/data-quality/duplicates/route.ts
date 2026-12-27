@@ -8,6 +8,7 @@ import {
   invalidatePossibleDuplicateCache,
   isDupAiEnabled,
   listPersistedDuplicateGroups,
+  persistedDuplicateSummary,
   setDupAiEnabled,
 } from "@/lib/tx-dedupe";
 import { isSplitChild } from "@/lib/tx-splits";
@@ -28,6 +29,17 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({
         ok: true,
         job: getDupScanProgress(),
+        scannedAt: Date.now(),
+      });
+    }
+
+    const wantSummary =
+      req.nextUrl.searchParams.get("summary") === "1" ||
+      req.nextUrl.searchParams.get("summary") === "true";
+    if (wantSummary) {
+      return NextResponse.json({
+        ok: true,
+        ...persistedDuplicateSummary(),
         scannedAt: Date.now(),
       });
     }
